@@ -30,6 +30,7 @@ getrandom = "0.4"
 landlock = "0.4"
 libc = "0.2"
 seccompiler = "0.5"
+serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 windows-sys = "0.61"
 

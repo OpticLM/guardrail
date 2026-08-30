@@ -9,6 +9,10 @@ license.workspace = true
 [dependencies]
 guardrail-core.workspace = true
 
+# Forwarded from `guardrail-core`; see that crate's feature documentation.
+[features]
+serde = ["guardrail-core/serde"]
+
 [target.'cfg(target_os = "linux")'.dependencies]
 guardrail-linux.workspace = true
 

@@ -6,6 +6,14 @@
 //! [`Backend`] trait that platform crates (e.g. `guardrail-linux`) implement.
 //! Its process handles contain small target-gated implementations, while the
 //! crate itself compiles on every platform.
+//!
+//! # Features
+//!
+//! - `serde` (off by default) — derives `Serialize`/`Deserialize` for the
+//!   policy types, so a [`SandboxConfig`] can be read straight from a
+//!   configuration file. Field and variant names are kebab-case, every field
+//!   is optional and falls back to [`SandboxConfig::default`], and unknown
+//!   keys are rejected so a typo cannot silently drop part of a policy.
 
 mod backend;
 mod command;

@@ -29,6 +29,11 @@ use crate::policy::{
 ///   not just the sandboxed tree, and is not enforced for privileged users
 ///   (root, or Linux `CAP_SYS_RESOURCE`/`CAP_SYS_ADMIN`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    serde(default, deny_unknown_fields, rename_all = "kebab-case")
+)]
 pub struct ResourceLimits {
     /// Maximum address space (virtual memory) in **bytes**.
     pub memory_bytes: Option<u64>,
@@ -59,6 +64,11 @@ pub struct ResourceLimits {
 /// };
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    serde(default, deny_unknown_fields, rename_all = "kebab-case")
+)]
 pub struct SandboxConfig {
     /// Filesystem rules, in the order they were declared.
     pub fs: Vec<FsAccess>,
@@ -170,6 +180,8 @@ impl SandboxConfig {
 /// shed its ACEs without any malice; verification detects that and triggers a
 /// rebuild ("self-heal"). More verification costs more DACL reads at startup.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 pub enum WindowsAclVerification {
     /// Trust the manifest; read no DACLs.
     None,

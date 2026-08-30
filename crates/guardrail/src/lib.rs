@@ -24,6 +24,11 @@
 //!
 //! See each backend crate's documentation for the platform's exact semantics
 //! and limits.
+//!
+//! # Features
+//!
+//! - `serde` (off by default) — forwards `guardrail-core/serde`, deriving
+//!   `Serialize`/`Deserialize` for [`SandboxConfig`] and the policy types.
 
 pub use guardrail_core::*;
 

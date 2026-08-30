@@ -7,7 +7,14 @@ repository.workspace = true
 license.workspace = true
 
 [dependencies]
+serde = { workspace = true, optional = true }
 thiserror.workspace = true
+
+# Derives `Serialize`/`Deserialize` for the policy types so a `SandboxConfig`
+# can be read from a configuration file. Off by default: library consumers that
+# build a config in Rust pay nothing for it.
+[features]
+serde = ["dep:serde"]
 
 # `libc::sigaction` verifies that child status stays waitable, `libc::waitid`
 # preserves it until `SharedSandboxChild` can reap under the kill mutex, and

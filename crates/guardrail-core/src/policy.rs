@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 /// right (read, write, execute), rules are evaluated in declaration order and
 /// the last matching rule wins.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 pub enum FsAccess {
     /// Grant read access to `path` and everything beneath it.
     ReadAllow(PathBuf),
@@ -119,6 +121,8 @@ pub fn canonicalize_for_explain(path: &Path) -> std::io::Result<PathBuf> {
 /// Unix-domain sockets are host-local IPC, not network reach, so no level
 /// restricts `AF_UNIX`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 pub enum NetworkPolicy {
     /// Every socket family except `AF_UNIX` is denied.
     #[default]
@@ -155,6 +159,8 @@ pub enum NetworkPolicy {
 ///
 /// [`SandboxConfig::linux_user_namespaces`]: crate::SandboxConfig::linux_user_namespaces
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 pub enum UserNamespacePolicy {
     /// Deny creating or joining namespaces: on Landlock ABI 12+, namespace-
     /// bearing `unshare`, `clone`, and `clone3` calls, plus `setns`, are
