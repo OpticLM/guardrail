@@ -1,0 +1,19 @@
+[package]
+name = "guardrail-exec"
+version.workspace = true
+edition.workspace = true
+description = "Run a command under a guardrail sandbox described by a TOML policy file."
+repository.workspace = true
+license.workspace = true
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+guardrail = { workspace = true, features = ["serde"] }
+toml = { version = "1", default-features = false, features = [
+  "parse",
+  "serde",
+  "std",
+] }
+
+[lints]
+workspace = true

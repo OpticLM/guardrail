@@ -3,6 +3,7 @@ resolver = "3"
 members = [
   "crates/guardrail",
   "crates/guardrail-core",
+  "crates/guardrail-exec",
   "crates/guardrail-linux",
   "crates/guardrail-macos",
   "crates/guardrail-napi",
@@ -11,6 +12,7 @@ members = [
 default-members = [
   "crates/guardrail",
   "crates/guardrail-core",
+  "crates/guardrail-exec",
   "crates/guardrail-napi",
 ]
 
