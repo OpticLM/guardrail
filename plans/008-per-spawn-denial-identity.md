@@ -1,4 +1,4 @@
-# 007 — Per-spawn denial identity
+# 008 — Per-spawn denial identity
 
 Each spawn gets an identity that the OS log carries, so a logged denial ties
 back to the command that caused it. The case to separate is concurrent tool

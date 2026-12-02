@@ -1,4 +1,4 @@
-# 008 — One policy evaluator in core
+# 009 — One policy evaluator in core
 
 Add a public, pure `explain` to core. Given a path and a right, it returns
 whether the ordered fs rules allow that right there, plus the index of the
@@ -7,8 +7,7 @@ last-rule-wins.
 
 - It is `final_effect` from `guardrail-linux/src/fs.rs` and
   `guardrail-windows/src/acl.rs`, extended to return the rule index.
-- Replace both private copies with it. Replace macOS's per-right exclusion
-  helpers too, if they reduce to it.
+- Replace both private copies with it.
 - Core needs a public read/write/execute right type for this.
 - `explain` is pure and touches no filesystem. Backends match on canonical
   paths, so also expose a sandbox-level `explain` (Rust and napi) that

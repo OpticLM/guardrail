@@ -1,4 +1,4 @@
-# 009 — Document the in-band denial contract
+# 010 — Document the in-band denial contract
 
 What a sandboxed process sees on denial is the channel the model reads.
 Document it as public contract, per platform, next to `explain` in the crate

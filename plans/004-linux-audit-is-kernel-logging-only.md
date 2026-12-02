@@ -17,7 +17,7 @@ denials. Remove everything else the denial-observability branch added on Linux.
   - The group needs a root host, where read-deny masks hide instead of
     refusing, so its main target never produces an error.
 - Mount-mask denials then reach no kernel record. Say so where auditing is
-  documented; their channel is the in-band errno (009).
+  documented; their channel is the in-band errno (010).
 - Correct the audit docs that remain. These facts are verified against Linux
   v7.4-rc4:
   - seccomp writes no records when the kernel boots with `audit=0`, lacks

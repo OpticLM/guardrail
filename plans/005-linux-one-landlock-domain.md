@@ -4,7 +4,7 @@ Merge the filesystem, `OutboundOnly` network, and IPC rulesets into one
 ruleset with one `landlock_restrict_self`.
 
 - With one domain, each spawn has a single `domain=` id in audit records, the
-  Linux instance key (007). It also leaves 15 of Landlock's 16 layers for
+  Linux instance key (008). It also leaves 15 of Landlock's 16 layers for
   nested sandboxes instead of 13.
 - The kernel allows it: one `landlock_ruleset_attr` carries
   `handled_access_fs`, `handled_access_net`, and `scoped` together. The child
