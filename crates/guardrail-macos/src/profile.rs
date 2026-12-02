@@ -41,71 +41,46 @@ pub(crate) fn build_policy_rules(config: &SandboxConfig) -> Result<String> {
         format!("(deny default (with message \"{DEFAULT_DENY_TAG}\"))\n(debug deny)\n");
 
     for (index, rule) in config.fs.iter().enumerate() {
-        let later_rules = &config.fs[index + 1..];
         match rule {
             FsAccess::ReadAllow(path) => {
-                let exclusions = read_deny_paths(later_rules);
-                push_path_rules(
-                    &mut source,
-                    "allow",
-                    &["file-read*"],
-                    path,
-                    &exclusions,
-                    None,
-                )?;
+                push_path_rules(&mut source, "allow", &["file-read*"], path, None)?;
             }
             FsAccess::ReadDeny(path) => {
-                let exclusions = read_allow_paths(later_rules);
                 push_path_rules(
                     &mut source,
                     "deny",
                     &["file-read*"],
                     path,
-                    &exclusions,
                     Some(&rule_tag(index)),
                 )?;
             }
             FsAccess::WriteAllow(path) => {
-                let exclusions = write_deny_paths(later_rules);
-                push_path_rules(
-                    &mut source,
-                    "allow",
-                    &["file-write*"],
-                    path,
-                    &exclusions,
-                    None,
-                )?;
+                push_path_rules(&mut source, "allow", &["file-write*"], path, None)?;
             }
             FsAccess::WriteDeny(path) => {
-                let exclusions = write_allow_paths(later_rules);
                 push_path_rules(
                     &mut source,
                     "deny",
                     &["file-write*"],
                     path,
-                    &exclusions,
                     Some(&rule_tag(index)),
                 )?;
             }
             FsAccess::ExecuteAllow(path) => {
-                let exclusions = execute_deny_paths(later_rules);
                 push_path_rules(
                     &mut source,
                     "allow",
                     &["file-map-executable", "process-exec*"],
                     path,
-                    &exclusions,
                     None,
                 )?;
             }
             FsAccess::ExecuteDeny(path) => {
-                let exclusions = execute_allow_paths(later_rules);
                 push_path_rules(
                     &mut source,
                     "deny",
                     &["file-map-executable", "process-exec*"],
                     path,
-                    &exclusions,
                     Some(&rule_tag(index)),
                 )?;
             }
@@ -135,11 +110,10 @@ fn push_path_rules(
     action: &str,
     operations: &[&str],
     path: &Path,
-    exclusions: &[PathBuf],
     message: Option<&str>,
 ) -> Result<()> {
     for path in path_variants(path) {
-        push_path_rule(source, action, operations, &path, exclusions, message)?;
+        push_path_rule(source, action, operations, &path, message)?;
     }
     Ok(())
 }
@@ -149,12 +123,11 @@ fn push_path_rule(
     action: &str,
     operations: &[&str],
     path: &Path,
-    exclusions: &[PathBuf],
     message: Option<&str>,
 ) -> Result<()> {
     for operation in operations {
         source.push_str(&format!("({action} {operation} "));
-        push_subpath_filter(source, path, exclusions)?;
+        push_subpath_filter(source, path)?;
         if let Some(message) = message {
             source.push_str(&format!(" (with message \"{message}\")"));
         }
@@ -163,84 +136,11 @@ fn push_path_rule(
     Ok(())
 }
 
-fn push_subpath_filter(source: &mut String, path: &Path, exclusions: &[PathBuf]) -> Result<()> {
-    if exclusions.is_empty() {
-        source.push_str("(subpath \"");
-        source.push_str(&sbpl_string(path)?);
-        source.push_str("\")");
-        return Ok(());
-    }
-
-    source.push_str("(require-all (subpath \"");
+fn push_subpath_filter(source: &mut String, path: &Path) -> Result<()> {
+    source.push_str("(subpath \"");
     source.push_str(&sbpl_string(path)?);
     source.push_str("\")");
-    for exclusion in exclusions {
-        source.push_str(" (require-not (subpath \"");
-        source.push_str(&sbpl_string(exclusion)?);
-        source.push_str("\"))");
-    }
-    source.push(')');
     Ok(())
-}
-
-fn read_allow_paths(rules: &[FsAccess]) -> Vec<PathBuf> {
-    rules
-        .iter()
-        .flat_map(|rule| match rule {
-            FsAccess::ReadAllow(path) => path_variants(path),
-            _ => Vec::new(),
-        })
-        .collect()
-}
-
-fn read_deny_paths(rules: &[FsAccess]) -> Vec<PathBuf> {
-    rules
-        .iter()
-        .flat_map(|rule| match rule {
-            FsAccess::ReadDeny(path) => path_variants(path),
-            _ => Vec::new(),
-        })
-        .collect()
-}
-
-fn write_allow_paths(rules: &[FsAccess]) -> Vec<PathBuf> {
-    rules
-        .iter()
-        .flat_map(|rule| match rule {
-            FsAccess::WriteAllow(path) => path_variants(path),
-            _ => Vec::new(),
-        })
-        .collect()
-}
-
-fn write_deny_paths(rules: &[FsAccess]) -> Vec<PathBuf> {
-    rules
-        .iter()
-        .flat_map(|rule| match rule {
-            FsAccess::WriteDeny(path) => path_variants(path),
-            _ => Vec::new(),
-        })
-        .collect()
-}
-
-fn execute_allow_paths(rules: &[FsAccess]) -> Vec<PathBuf> {
-    rules
-        .iter()
-        .flat_map(|rule| match rule {
-            FsAccess::ExecuteAllow(path) => path_variants(path),
-            _ => Vec::new(),
-        })
-        .collect()
-}
-
-fn execute_deny_paths(rules: &[FsAccess]) -> Vec<PathBuf> {
-    rules
-        .iter()
-        .flat_map(|rule| match rule {
-            FsAccess::ExecuteDeny(path) => path_variants(path),
-            _ => Vec::new(),
-        })
-        .collect()
 }
 
 fn path_variants(path: &Path) -> Vec<PathBuf> {
@@ -468,51 +368,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn filesystem_rule_exclusions_emit_canonical_path_alias() {
-        let root = std::env::temp_dir().join(format!(
-            "guardrail-macos-profile-exclusion-alias-{}-{}",
-            std::process::id(),
-            unique_suffix()
-        ));
-        let real = root.join("real");
-        let alias = root.join("alias");
-        let secret_alias = alias.join("secret");
-        let secret_real = real.join("secret");
-        std::fs::create_dir_all(&real).unwrap();
-        std::os::unix::fs::symlink(&real, &alias).unwrap();
-
-        let config = SandboxConfig {
-            fs: vec![
-                FsAccess::ReadAllow(alias.clone()),
-                FsAccess::ReadDeny(secret_alias.clone()),
-            ],
-            network: NetworkPolicy::Deny,
-            linux_unix_sockets: vec![],
-            limits: ResourceLimits::default(),
-            env: BTreeMap::new(),
-            darwin_sandbox_profiles: vec![],
-            linux_user_namespaces: UserNamespacePolicy::Deny,
-            linux_audit_denials: false,
-            windows_cache_namespace: None,
-            windows_manifest_dir: None,
-            windows_acl_verification: guardrail_core::WindowsAclVerification::default(),
-        };
-        let profile = build(&config).unwrap();
-
-        assert!(profile.source.contains(&format!(
-            "(require-not (subpath \"{}\"))",
-            sbpl_string(&secret_alias).unwrap()
-        )));
-        assert!(profile.source.contains(&format!(
-            "(require-not (subpath \"{}\"))",
-            sbpl_string(&canonical_test_path(&secret_real)).unwrap()
-        )));
-
-        let _ = std::fs::remove_dir_all(root);
-    }
-
     #[test]
     fn read_deny_emits_file_read_deny_rule() {
         let config = SandboxConfig {
@@ -667,14 +522,13 @@ mod tests {
                 "(version 1)\n",
                 "(deny default (with message \"guardrail:default\"))\n",
                 "(debug deny)\n",
-                "(allow file-read* (require-all (subpath \"/tmp\")",
-                "(require-not (subpath \"/tmp/secret\"))",
-                "(deny file-read* (require-all (subpath \"/tmp/secret\")",
-                "(require-not (subpath \"/tmp/secret/public.txt\"))",
+                "(allow file-read* (subpath \"/tmp\"))\n",
+                "(deny file-read* (subpath \"/tmp/secret\") (with message \"guardrail:fs[1]\"))\n",
                 "(allow file-read* (subpath \"/tmp/secret/public.txt\"))\n",
                 "(allow file-write* (subpath \"/tmp/out\"))\n",
             ],
         );
+        assert!(!profile.source.contains("require-not"));
     }
 
     #[test]
@@ -691,13 +545,6 @@ mod tests {
         };
         let profile = build(&config).unwrap();
 
-        // The later allow gives the read deny an exclusion filter, so the tag
-        // is checked after `(require-all ...)` as well as after `(subpath ...)`.
-        assert!(
-            profile
-                .source
-                .contains("(deny file-read* (require-all (subpath \"/tmp/secret\")")
-        );
         for (prefix, tag) in [
             ("(deny file-read* ", "guardrail:fs[1]"),
             ("(deny file-write* ", "guardrail:fs[2]"),
@@ -873,12 +720,9 @@ mod tests {
     }
 
     #[test]
-    fn control_characters_in_exclusion_paths_are_rejected() {
+    fn control_characters_in_deny_paths_are_rejected() {
         let config = SandboxConfig {
-            fs: vec![
-                FsAccess::ReadAllow("/tmp".into()),
-                FsAccess::ReadDeny("/tmp/eva\nsive".into()),
-            ],
+            fs: vec![FsAccess::ReadDeny("/tmp/eva\nsive".into())],
             ..empty_config()
         };
 
