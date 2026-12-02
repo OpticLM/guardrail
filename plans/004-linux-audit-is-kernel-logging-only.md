@@ -34,3 +34,22 @@ denials. Remove everything else the denial-observability branch added on Linux.
 
 Done when no marker or group remains outside `plans/`, and both
 `cargo test --all-targets` and the Linux suite pass.
+
+## Outcome
+
+Implemented 2026-12-02. Removed the personality marker and pin, the marker
+construction probe, `linux_audit_group`, its N-API option, and their Linux
+probe/tests. `linux_audit_denials` now directly controls Landlock and seccomp
+self-logging. Updated the core, backend, crate, N-API, and README audit docs
+with the kernel logging conditions, Landlock youngest-domain accounting, and
+seccomp action precedence.
+
+Verification passed:
+
+- `cargo fmt --all -- --check`
+- `cargo test --all-targets`
+- `cargo test -p guardrail-linux --all-targets`
+- `pnpm build:debug` and `pnpm test` in `crates/guardrail-napi`
+
+The status row in `plans/README.md` was not edited because the repository
+instructions designate that file as a historical record.
