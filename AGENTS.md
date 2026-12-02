@@ -8,6 +8,10 @@
 
 **Ask, don't assume.** When an instruction is ambiguous or a decision could go several ways, ask the user. Do not silently pick the approach *you* think is right and proceed. This applies to API shape, feature scope, and platform behavior.
 
+**Comments say what the code cannot.** Record facts a reader could not see in the code: kernel and OS behavior, invariants, hazards. Do not narrate the process or restate intent; good code shows those itself.
+
+**Plans are terse and linear.** Tasks live in `plans/` as numbered files run in order. A task gives the key points and the reasoning, and leaves out anything an agent can discover itself. `plans/README.md` and plans 001–003 are historical records; never edit them.
+
 ## Repository
 
 `guardrail` is a cross-platform process-sandbox library. A single declarative policy (`guardrail-core`) is applied by per-OS backends (`guardrail-linux`, `guardrail-macos`, `guardrail-windows`), selected for Rust users by the `guardrail` facade crate, and exposed to Node via `guardrail-napi`.
