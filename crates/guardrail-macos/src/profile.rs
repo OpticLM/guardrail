@@ -2,19 +2,47 @@ use std::path::{Component, Path, PathBuf};
 
 use guardrail_core::{Error, FsAccess, NetworkPolicy, Result, SandboxConfig};
 
+/// Replaced with a random token for each spawned child after the policy has
+/// been validated and before the launcher's argv is prepared.
+pub(crate) const SPAWN_ID_PLACEHOLDER: &str = "__guardrail_spawn_id__";
+
 /// Tag carried by denials that no allow rule matched. Every tag starts with
 /// `guardrail:` so one unified-log predicate finds them all.
-const DEFAULT_DENY_TAG: &str = "guardrail:default";
+fn default_deny_tag() -> String {
+    format!("guardrail:{SPAWN_ID_PLACEHOLDER}:default")
+}
 
 /// Tag carried by denials from the deny rule at `index` of
 /// `SandboxConfig::fs`.
 fn rule_tag(index: usize) -> String {
-    format!("guardrail:fs[{index}]")
+    format!("guardrail:{SPAWN_ID_PLACEHOLDER}:fs[{index}]")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SeatbeltProfile {
     pub(crate) source: String,
+}
+
+impl SeatbeltProfile {
+    /// Materialize the validated profile template for one spawn.
+    pub(crate) fn with_spawn_id(&self, id: &str) -> Self {
+        // Restrict replacement to generated message fields: policy paths may
+        // contain the template token as ordinary data.
+        let placeholder = format!("guardrail:{SPAWN_ID_PLACEHOLDER}:");
+        let replacement = format!("guardrail:{id}:");
+        let source = self
+            .source
+            .split_inclusive('\n')
+            .map(|line| {
+                if line.contains("(with message \"guardrail:") {
+                    line.replace(&placeholder, &replacement)
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect();
+        Self { source }
+    }
 }
 
 pub(crate) fn build(config: &SandboxConfig) -> Result<SeatbeltProfile> {
@@ -37,8 +65,10 @@ pub(crate) fn build_with_imports(
 }
 
 pub(crate) fn build_policy_rules(config: &SandboxConfig) -> Result<String> {
-    let mut source =
-        format!("(deny default (with message \"{DEFAULT_DENY_TAG}\"))\n(debug deny)\n");
+    let mut source = format!(
+        "(deny default (with message \"{}\"))\n(debug deny)\n",
+        default_deny_tag()
+    );
 
     for (index, rule) in config.fs.iter().enumerate() {
         match rule {
@@ -245,7 +275,7 @@ mod tests {
 
         assert_eq!(
             profile.source,
-            "(version 1)\n(deny default (with message \"guardrail:default\"))\n(debug deny)\n"
+            "(version 1)\n(deny default (with message \"guardrail:__guardrail_spawn_id__:default\"))\n(debug deny)\n"
         );
     }
 
@@ -279,7 +309,7 @@ mod tests {
                 "(version 1)\n",
                 "(import \"/tmp/base-one.sb\")\n",
                 "(import \"/tmp/base-two.sb\")\n",
-                "(deny default (with message \"guardrail:default\"))\n",
+                "(deny default (with message \"guardrail:__guardrail_spawn_id__:default\"))\n",
                 "(debug deny)\n",
                 "(allow file-read* (subpath \"/tmp/in\"))\n",
             ],
@@ -386,7 +416,7 @@ mod tests {
         let profile = build(&config).unwrap();
 
         assert!(profile.source.contains(
-            "(deny file-read* (subpath \"/tmp/secret\") (with message \"guardrail:fs[0]\"))\n"
+            "(deny file-read* (subpath \"/tmp/secret\") (with message \"guardrail:__guardrail_spawn_id__:fs[0]\"))\n"
         ));
     }
 
@@ -434,7 +464,7 @@ mod tests {
 
         assert!(!profile.source.contains("(deny file-read*"));
         assert!(profile.source.contains(
-            "(deny file-write* (subpath \"/tmp/work\") (with message \"guardrail:fs[0]\"))\n"
+            "(deny file-write* (subpath \"/tmp/work\") (with message \"guardrail:__guardrail_spawn_id__:fs[0]\"))\n"
         ));
     }
 
@@ -487,10 +517,10 @@ mod tests {
 
         assert!(!profile.source.contains("(deny file-read*"));
         assert!(profile.source.contains(
-            "(deny file-map-executable (subpath \"/tmp/bin\") (with message \"guardrail:fs[0]\"))\n"
+            "(deny file-map-executable (subpath \"/tmp/bin\") (with message \"guardrail:__guardrail_spawn_id__:fs[0]\"))\n"
         ));
         assert!(profile.source.contains(
-            "(deny process-exec* (subpath \"/tmp/bin\") (with message \"guardrail:fs[0]\"))\n"
+            "(deny process-exec* (subpath \"/tmp/bin\") (with message \"guardrail:__guardrail_spawn_id__:fs[0]\"))\n"
         ));
     }
 
@@ -520,10 +550,10 @@ mod tests {
             &profile.source,
             &[
                 "(version 1)\n",
-                "(deny default (with message \"guardrail:default\"))\n",
+                "(deny default (with message \"guardrail:__guardrail_spawn_id__:default\"))\n",
                 "(debug deny)\n",
                 "(allow file-read* (subpath \"/tmp\"))\n",
-                "(deny file-read* (subpath \"/tmp/secret\") (with message \"guardrail:fs[1]\"))\n",
+                "(deny file-read* (subpath \"/tmp/secret\") (with message \"guardrail:__guardrail_spawn_id__:fs[1]\"))\n",
                 "(allow file-read* (subpath \"/tmp/secret/public.txt\"))\n",
                 "(allow file-write* (subpath \"/tmp/out\"))\n",
             ],
@@ -546,10 +576,22 @@ mod tests {
         let profile = build(&config).unwrap();
 
         for (prefix, tag) in [
-            ("(deny file-read* ", "guardrail:fs[1]"),
-            ("(deny file-write* ", "guardrail:fs[2]"),
-            ("(deny file-map-executable ", "guardrail:fs[3]"),
-            ("(deny process-exec* ", "guardrail:fs[3]"),
+            (
+                "(deny file-read* ",
+                "guardrail:__guardrail_spawn_id__:fs[1]",
+            ),
+            (
+                "(deny file-write* ",
+                "guardrail:__guardrail_spawn_id__:fs[2]",
+            ),
+            (
+                "(deny file-map-executable ",
+                "guardrail:__guardrail_spawn_id__:fs[3]",
+            ),
+            (
+                "(deny process-exec* ",
+                "guardrail:__guardrail_spawn_id__:fs[3]",
+            ),
         ] {
             let suffix = format!(" (with message \"{tag}\"))");
             let lines = profile

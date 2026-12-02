@@ -45,6 +45,11 @@ test('spawns a sandboxed child and reports a clean exit (Unix)', { skip: process
   })
   const child = sandbox.spawn('/usr/bin/true')
   assert.equal(typeof child.pid, 'number')
+  if (process.platform === 'darwin') {
+    assert.match(child.denialId, /^[0-9a-f]{32}$/)
+  } else {
+    assert.equal(child.denialId, null)
+  }
   const result = await child.wait()
   if (process.platform === 'darwin') {
     // macOS Seatbelt uses `(deny default)`, which denies more than filesystem

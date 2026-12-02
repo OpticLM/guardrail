@@ -3,19 +3,19 @@ use std::os::unix::process::CommandExt;
 
 use guardrail_core::{Backend, Error, Result, SandboxChild, SandboxCommand, SandboxConfig};
 
-use crate::{rlimit, seatbelt};
+use crate::{profile::SeatbeltProfile, rlimit, seatbelt};
 
 /// The macOS sandbox backend.
 pub struct MacosBackend {
     config: SandboxConfig,
-    seatbelt_profile: seatbelt::PreparedProfile,
+    seatbelt_profile: SeatbeltProfile,
 }
 
 impl MacosBackend {
     /// Create a new macOS backend.
     pub fn new(config: SandboxConfig) -> Result<Self> {
         Self::probe_support()?;
-        let seatbelt_profile = seatbelt::prepare(seatbelt::resolve(&config)?)?;
+        let seatbelt_profile = seatbelt::resolve(&config)?;
         Ok(Self {
             config,
             seatbelt_profile,
@@ -35,11 +35,13 @@ impl Backend for MacosBackend {
     }
 
     fn spawn(&self, command: SandboxCommand) -> Result<SandboxChild> {
+        let denial_id = seatbelt::new_spawn_id().map_err(Error::Spawn)?;
+        let profile = self.seatbelt_profile.with_spawn_id(&denial_id);
+        let profile = seatbelt::prepare(profile)?;
         // The launcher argv is built from the SandboxCommand; the launcher
         // execve then receives exactly the configuration environment.
-        let launcher =
-            seatbelt::PreparedLaunch::new(&self.seatbelt_profile, &command, &self.config.env)
-                .map_err(Error::Spawn)?;
+        let launcher = seatbelt::PreparedLaunch::new(&profile, &command, &self.config.env)
+            .map_err(Error::Spawn)?;
         // `into_std_command` applies cwd and stdio (dup2'd onto 0–2 before any
         // pre_exec closure runs) and clears the inherited environment; program
         // and args are never used because the pre_exec closure below always
@@ -66,7 +68,7 @@ impl Backend for MacosBackend {
         }
 
         let child = command.spawn().map_err(Error::Spawn)?;
-        Ok(SandboxChild::from_child(child))
+        Ok(SandboxChild::from_child_with_denial_id(child, denial_id))
     }
 }
 

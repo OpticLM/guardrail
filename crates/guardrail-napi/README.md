@@ -1345,7 +1345,9 @@ type=UNKNOWN[1424] msg=audit(1795442357.518:33): domain=1c9475220 status=dealloc
 domain in the forked child before `execve`; its `exe` and `comm` are
 therefore your host application's. Each spawn creates one Landlock domain
 covering filesystem, network (`outbound-only` only), and IPC rules, so all
-Landlock records for that spawn share one `domain=` id. The accompanying
+Landlock records for that spawn share one `domain=` id. Join the
+`LANDLOCK_DOMAIN` record's `pid` to the `child.pid` returned by that spawn;
+all access records carrying that `domain=` belong to it. The accompanying
 `SYSCALL` record is conditional on the task's audit context, as described
 above.
 
@@ -1414,21 +1416,22 @@ type=PATH msg=audit(1794788855.070:25): item=0 name="/tmp/.tmptWc5AG/" inode=582
 ### macOS
 
 Nothing needs to be turned on. macOS writes Seatbelt denials to the unified
-log, and guardrail tags each denial its generated profile makes. The tag is
-the last line of the denial's message:
+log, and guardrail tags each denial its generated profile makes. Every child
+exposes a random `denialId` (null on Linux and Windows); the tag is the
+last line of the denial's message:
 
-- `guardrail:fs[N]`: the deny rule at index `N` of your `fs` array (counting
+- `guardrail:<id>:fs[N]`: the deny rule at index `N` of your `fs` array (counting
   from 0) refused the access. When several deny rules cover it, `N` is the
   last of them, as the last rule decides.
-- `guardrail:default`: no allow rule matched. This covers a path `fs` does not
+- `guardrail:<id>:default`: no allow rule matched. This covers a path `fs` does not
   grant, a connection `network` does not allow, and everything else Seatbelt
   denies by default, such as Mach lookups, IPC, and sysctl reads.
 
 Read the log as an admin user; `sudo` is not needed:
 
 ```sh
-log stream --style ndjson --predicate 'sender == "Sandbox" AND eventMessage CONTAINS "guardrail:"'
-log show --last 5m --predicate 'sender == "Sandbox" AND eventMessage CONTAINS "guardrail:"'
+log stream --style ndjson --predicate 'sender == "Sandbox" AND eventMessage CONTAINS "guardrail:<id>:"'
+log show --last 5m --predicate 'sender == "Sandbox" AND eventMessage CONTAINS "guardrail:<id>:"'
 ```
 
 The `sender` clause leaves out the `log` tool's own records, which quote the
@@ -1440,8 +1443,10 @@ over the default or `compact` output sees the denial and its tag on separate
 lines. With `--style ndjson` each denial is one record whose `eventMessage`
 ends in `\nguardrail:…`.
 
-- The tag names the rule, not the sandbox. Attribute a denial to a sandbox by
-  the process name and pid in the message.
+- The id identifies the spawn but does not authenticate it. It is random and
+  unique enough for concurrent attribution, not secret.
+- A persistent shell is one spawn, so all commands inside it share one id;
+  attribute individual commands by time.
 - The kernel folds repeated denials into `N duplicate reports for Sandbox: …`
   records. These keep the tag, so counting records gives a lower bound.
 - Denials made by rules in a `darwinSandboxProfiles` import carry no tag.
@@ -1451,7 +1456,7 @@ ends in `\nguardrail:…`.
 - Expect routine records. The dynamic loader probes paths when every process
   starts, such as reading `/System/Volumes/Preboot/Cryptexes/OS` and writing
   `/dev/dtracehelper`. Unless your policy grants them, each spawn logs them as
-  `guardrail:default`.
+  `guardrail:<id>:default`.
 
 Tested result: macOS 15.8.2 and 26.7.2, arm64, through the Rust backend. A
 probe ran under `fs` rules equivalent to `[{ kind: 'read-allow', path:
@@ -1463,9 +1468,9 @@ printed:
 
 ```text
 2026-11-23 15:23:39.554 E  kernel[0:2ba7] [com.apple.sandbox.reporting:violation] Sandbox: guardrail-macos-probe(2866) deny(1) file-read-data /private/tmp/guardrail-demo/secret.txt
-guardrail:fs[1]
+guardrail:0123456789abcdef0123456789abcdef:fs[1]
 2026-11-23 15:23:39.569 E  kernel[0:2baa] [com.apple.sandbox.reporting:violation] Sandbox: guardrail-macos-probe(2867) deny(1) file-read-data /private/tmp/guardrail-outside.txt
-guardrail:default
+guardrail:fedcba9876543210fedcba9876543210:default
 ```
 
 ## Platform Capability Matrix

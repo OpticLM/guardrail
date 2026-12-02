@@ -32,13 +32,17 @@
 //!
 //! # Denial log tags
 //!
-//! Guardrail does not read or expose sandbox logs. Each denial made by the
-//! generated profile is tagged in the macOS unified log: the last line of the
-//! denial's message is `guardrail:fs[N]` when the deny rule at index `N` of
-//! [`guardrail_core::SandboxConfig::fs`] refused it, or `guardrail:default`
-//! when no allow rule matched. Filter with
-//! `log stream --style ndjson --predicate 'sender == "Sandbox" AND eventMessage CONTAINS "guardrail:"'`.
+//! Guardrail does not read or expose sandbox logs. Each spawn gets a random
+//! id, exposed as [`guardrail_core::SandboxChild::denial_id`], and the last
+//! line of each denial's message is tagged with that id:
+//! `guardrail:<id>:fs[N]` when the deny rule at index `N` of
+//! [`guardrail_core::SandboxConfig::fs`] refused it, or
+//! `guardrail:<id>:default` when no allow rule matched. Filter one spawn with
+//! `log stream --style ndjson --predicate 'sender == "Sandbox" AND eventMessage CONTAINS "guardrail:<id>:"'`.
 //! Denials made by rules in imported profiles carry no tag.
+//!
+//! A persistent shell is one spawn, so every command run inside it shares one
+//! id. Attribute commands within that shell by time, not by denial id.
 //!
 //! # Tips: common macOS runtime grants
 //!

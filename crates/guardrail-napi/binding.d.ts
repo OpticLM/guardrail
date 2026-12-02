@@ -27,6 +27,11 @@ export declare class SandboxChild {
   /** OS process id of the child. */
   get pid(): number
   /**
+   * Random identifier embedded in macOS Seatbelt denial tags. It is `null`
+   * on Linux and Windows, where no macOS tag is emitted.
+   */
+  get denialId(): string | null
+  /**
    * Wait for the child to exit on a dedicated thread, resolving with its
    * [`ExitResult`]. Calling `wait()` while another wait is active, or
    * after one succeeds, rejects; the `index.ts` facade memoizes the

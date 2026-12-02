@@ -10,6 +10,12 @@ use crate::profile::SeatbeltProfile;
 pub(crate) const SANDBOX_EXEC_PATH: &str = "/usr/bin/sandbox-exec";
 const SANDBOX_EXEC: &CStr = c"/usr/bin/sandbox-exec";
 
+pub(crate) fn new_spawn_id() -> io::Result<String> {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).map_err(io::Error::other)?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
 /// A Seatbelt profile encoded in the parent for the launcher's argv.
 #[derive(Clone)]
 pub(crate) struct PreparedProfile(CString);
@@ -213,6 +219,31 @@ mod tests {
     }
 
     #[test]
+    fn prepared_profile_materializes_one_spawn_id() {
+        let profile = crate::profile::SeatbeltProfile {
+            source: "(allow file-read* (subpath \"/tmp/__guardrail_spawn_id__\"))\n\
+                     (deny default (with message \"guardrail:__guardrail_spawn_id__:default\"))\n\
+                     (deny file-read* (with message \"guardrail:__guardrail_spawn_id__:fs[0]\"))\n"
+                .into(),
+        }
+        .with_spawn_id("0123456789abcdef");
+        let profile = prepare(profile).unwrap();
+        let source = profile.0.to_str().unwrap();
+        assert!(source.contains("/tmp/__guardrail_spawn_id__"));
+        assert!(source.contains("guardrail:0123456789abcdef:default"));
+        assert!(source.contains("guardrail:0123456789abcdef:fs[0]"));
+        assert!(!source.contains("guardrail:__guardrail_spawn_id__:"));
+    }
+
+    #[test]
+    fn spawn_id_is_random_hex() {
+        let id = new_spawn_id().unwrap();
+
+        assert_eq!(id.len(), 32);
+        assert!(id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    }
+
+    #[test]
     fn custom_profile_paths_are_imported_before_generated_policy() {
         let first = std::env::temp_dir().join(format!(
             "guardrail-seatbelt-{}-{}.sb",
@@ -253,7 +284,7 @@ mod tests {
                 "(version 1)\n\
                  (import \"{first_import}\")\n\
                  (import \"{second_import}\")\n\
-                 (deny default (with message \"guardrail:default\"))\n\
+                 (deny default (with message \"guardrail:__guardrail_spawn_id__:default\"))\n\
                  (debug deny)\n\
                  (allow file-read* (subpath \"/generated-read\"))\n",
             )

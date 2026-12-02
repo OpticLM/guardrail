@@ -43,6 +43,11 @@ export class SandboxChild {
     return this.#native.pid
   }
 
+  /** Random id in macOS Seatbelt denial tags; null on other platforms. */
+  get denialId(): string | null {
+    return this.#native.denialId
+  }
+
   /**
    * Resolve with the child's `ExitResult` once it exits. Memoized: every call
    * returns the same promise, so it can be awaited any number of times.

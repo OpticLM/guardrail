@@ -26,6 +26,7 @@ guardrail-core = { path = "crates/guardrail-core" }
 guardrail-linux = { path = "crates/guardrail-linux" }
 guardrail-macos = { path = "crates/guardrail-macos" }
 guardrail-windows = { path = "crates/guardrail-windows" }
+getrandom = "0.4"
 landlock = "0.4"
 libc = "0.2"
 seccompiler = "0.5"

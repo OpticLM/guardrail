@@ -640,6 +640,20 @@ impl SandboxChild {
         self.inner.pid()
     }
 
+    /// Random identifier embedded in macOS Seatbelt denial tags. It is `null`
+    /// on Linux and Windows, where no macOS tag is emitted.
+    #[napi(getter)]
+    pub fn denial_id(&self) -> Option<String> {
+        #[cfg(target_os = "macos")]
+        {
+            Some(self.inner.denial_id().to_owned())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
+    }
+
     /// Wait for the child to exit on a dedicated thread, resolving with its
     /// [`ExitResult`]. Calling `wait()` while another wait is active, or
     /// after one succeeds, rejects; the `index.ts` facade memoizes the

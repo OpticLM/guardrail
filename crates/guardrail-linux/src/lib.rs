@@ -196,6 +196,10 @@
 //! `-a never,task` rule matched. The `LANDLOCK_DOMAIN` record that introduces
 //! a domain gives the pid of the spawned child, because the domain is created
 //! in the forked child before `execve`.
+//! Join that pid to the process handle's `SandboxChild::id()`; all Landlock
+//! access records carrying the domain's `domain=` value belong to that spawn.
+//! Seccomp records carry only the pid of the process that was denied, so join
+//! them by pid (and `exe` when useful).
 //!
 //! The seccomp filters are installed with `SECCOMP_FILTER_FLAG_LOG`, except
 //! the `ENOSYS` fallback filter, which covers io_uring and, below Landlock ABI

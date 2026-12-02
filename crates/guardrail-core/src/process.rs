@@ -49,6 +49,8 @@ struct SandboxChildInner {
 #[cfg(not(windows))]
 struct SandboxChildInner {
     child: Child,
+    #[cfg(target_os = "macos")]
+    denial_id: String,
 }
 
 impl SandboxChild {
@@ -58,6 +60,13 @@ impl SandboxChild {
             not(windows) => self.inner.child.id(),
             windows => self.inner.pid
         }
+    }
+
+    /// The random identifier embedded in this child's macOS Seatbelt denial
+    /// tags. It is unavailable on other platforms.
+    #[cfg(target_os = "macos")]
+    pub fn denial_id(&self) -> &str {
+        &self.inner.denial_id
     }
 
     /// Wait for the child to exit, returning its status.
@@ -241,7 +250,20 @@ impl SandboxChild {
     #[cfg(not(windows))]
     pub fn from_child(child: Child) -> Self {
         SandboxChild {
-            inner: SandboxChildInner { child },
+            inner: SandboxChildInner {
+                child,
+                #[cfg(target_os = "macos")]
+                denial_id: String::new(),
+            },
+        }
+    }
+
+    /// Construct a macOS child with the identifier in its Seatbelt denial
+    /// tags.
+    #[cfg(target_os = "macos")]
+    pub fn from_child_with_denial_id(child: Child, denial_id: String) -> Self {
+        SandboxChild {
+            inner: SandboxChildInner { child, denial_id },
         }
     }
 
@@ -326,6 +348,8 @@ impl SandboxChild {
 #[derive(Debug, Clone)]
 pub struct SharedSandboxChild {
     pid: u32,
+    #[cfg(target_os = "macos")]
+    denial_id: String,
     #[cfg(windows)]
     job: Option<Arc<OwnedHandle>>,
     state: Arc<Mutex<SharedState>>,
@@ -347,11 +371,15 @@ impl SharedSandboxChild {
     /// Wrap a single-owner [`SandboxChild`] in a shareable handle.
     pub fn new(child: SandboxChild) -> Self {
         let pid = child.id();
+        #[cfg(target_os = "macos")]
+        let denial_id = child.denial_id().to_owned();
         // TODO: handle errors properly?
         #[cfg(windows)]
         let job = child.try_clone_job().map(Arc::new).ok();
         Self {
             pid,
+            #[cfg(target_os = "macos")]
+            denial_id,
             #[cfg(windows)]
             job,
             state: Arc::new(Mutex::new(SharedState::Ready(child))),
@@ -361,6 +389,13 @@ impl SharedSandboxChild {
     /// The OS-assigned process id of the child.
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    /// The random identifier embedded in this child's macOS Seatbelt denial
+    /// tags. It is unavailable on other platforms.
+    #[cfg(target_os = "macos")]
+    pub fn denial_id(&self) -> &str {
+        &self.denial_id
     }
 
     // Tolerate a poisoned mutex rather than unwrapping: if a concurrent
