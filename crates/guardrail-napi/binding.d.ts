@@ -150,7 +150,8 @@ export interface SandboxOptions {
    * Ignored on macOS and Windows. Set `"allow"` only when the child runs
    * its own nested sandbox (Chromium/Electron, bubblewrap, rootless
    * containers): it re-enables user-namespace creation and the mount
-   * machinery such a sandbox needs.
+   * machinery such a sandbox needs. Linux uses Landlock ABI 12+ and a
+   * seccomp fallback on older Landlock ABIs.
    */
   linuxUserNamespaces?: UserNamespacePolicy
   /**
@@ -262,7 +263,8 @@ export interface SpawnOptions {
    * Ignored on macOS and Windows. Set `"allow"` only when the child runs
    * its own nested sandbox (Chromium/Electron, bubblewrap, rootless
    * containers): it re-enables user-namespace creation and the mount
-   * machinery such a sandbox needs.
+   * machinery such a sandbox needs. Linux uses Landlock ABI 12+ and a
+   * seccomp fallback on older Landlock ABIs.
    */
   linuxUserNamespaces?: UserNamespacePolicy
   /**

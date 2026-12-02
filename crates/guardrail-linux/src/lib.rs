@@ -198,7 +198,8 @@
 //! in the forked child before `execve`.
 //!
 //! The seccomp filters are installed with `SECCOMP_FILTER_FLAG_LOG`, except
-//! the `ENOSYS` fallback filter, which every `clone3` attempt would flood.
+//! the `ENOSYS` fallback filter, which covers io_uring and, below Landlock ABI
+//! 12, every `clone3` attempt.
 //! Seccomp logging follows the highest-precedence action; filters returning
 //! the same action use the newest filter's logging flag, and `KILL` is always
 //! logged. The kernel writes no seccomp records when it boots with `audit=0`,
@@ -222,14 +223,16 @@
 //! gracefully).
 //!
 //! Under `UserNamespacePolicy::Deny` (the default), creating or joining
-//! namespaces is denied too — `unshare(CLONE_NEWUSER)`, `clone(CLONE_NEWUSER)`,
-//! and `setns` with `EPERM`, `clone3` with `ENOSYS` so runtimes fall back to
-//! the inspectable `clone` — along with the mount machinery (`mount`,
-//! `pivot_root`, `chroot`, the new mount API), which unprivileged code can
-//! only exercise inside a user namespace it owns. Set
-//! `SandboxConfig::linux_user_namespaces` to `Allow` only when the child runs
-//! its own nested sandbox (Chromium/Electron, bubblewrap, rootless
-//! containers).
+//! namespaces is denied too. On Landlock ABI 12+ the single domain handles
+//! namespace use, so namespace-bearing `unshare`, `clone`, and `clone3` calls
+//! plus `setns` are denied by Landlock; plain `clone3` remains available.
+//! Below ABI 12 the seccomp fallback returns `EPERM` for the inspectable calls
+//! and `ENOSYS` for `clone3` so runtimes fall back to `clone`. The mount
+//! machinery (`mount`, `pivot_root`, `chroot`, the new mount API) remains a
+//! seccomp trap, because a root host keeps its capabilities inside its own
+//! user namespace. Set `SandboxConfig::linux_user_namespaces` to `Allow` only
+//! when the child runs its own nested sandbox (Chromium/Electron, bubblewrap,
+//! rootless containers).
 //!
 //! The result is policy enforcement and harm reduction against opportunistic
 //! and most deliberate misbehavior, not Chromium-grade isolation: the child

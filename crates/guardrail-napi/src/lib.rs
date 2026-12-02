@@ -133,7 +133,8 @@ pub struct SandboxOptions {
     /// Ignored on macOS and Windows. Set `"allow"` only when the child runs
     /// its own nested sandbox (Chromium/Electron, bubblewrap, rootless
     /// containers): it re-enables user-namespace creation and the mount
-    /// machinery such a sandbox needs.
+    /// machinery such a sandbox needs. Linux uses Landlock ABI 12+ and a
+    /// seccomp fallback on older Landlock ABIs.
     pub linux_user_namespaces: Option<JsUserNamespacePolicy>,
     /// Linux-only opt-in: record this sandbox's denials in the host audit
     /// log; `false` if omitted. Landlock (ABI v7+) and seccomp record their
@@ -195,7 +196,8 @@ pub struct SpawnOptions {
     /// Ignored on macOS and Windows. Set `"allow"` only when the child runs
     /// its own nested sandbox (Chromium/Electron, bubblewrap, rootless
     /// containers): it re-enables user-namespace creation and the mount
-    /// machinery such a sandbox needs.
+    /// machinery such a sandbox needs. Linux uses Landlock ABI 12+ and a
+    /// seccomp fallback on older Landlock ABIs.
     pub linux_user_namespaces: Option<JsUserNamespacePolicy>,
     /// Linux-only opt-in: record this sandbox's denials in the host audit
     /// log; `false` if omitted. Landlock (ABI v7+) and seccomp record their

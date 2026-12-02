@@ -58,9 +58,10 @@ pub enum NetworkPolicy {
 /// Linux user-namespace policy.
 /// Default is [`UserNamespacePolicy::Deny`].
 ///
-/// **Linux-only.** Enforced with seccomp by the Linux backend; the macOS and
-/// Windows backends ignore [`SandboxConfig::linux_user_namespaces`] (neither
-/// platform has an equivalent unprivileged facility).
+/// **Linux-only.** Enforced with Landlock's namespace permission on ABI 12+
+/// and with seccomp on older Landlock ABIs; the macOS and Windows backends
+/// ignore [`SandboxConfig::linux_user_namespaces`] (neither platform has an
+/// equivalent unprivileged facility).
 ///
 /// Creating a user namespace grants the child ambient capabilities inside it,
 /// unlocking kernel interfaces (mount machinery, further namespace kinds)
@@ -71,12 +72,14 @@ pub enum NetworkPolicy {
 /// [`SandboxConfig::linux_user_namespaces`]: crate::SandboxConfig::linux_user_namespaces
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UserNamespacePolicy {
-    /// Deny creating or joining namespaces: `unshare(CLONE_NEWUSER)`,
-    /// `clone(CLONE_NEWUSER)`, and `setns` fail with `EPERM`; `clone3` fails
-    /// with `ENOSYS` (seccomp cannot read its flags struct, and the `ENOSYS`
-    /// makes runtimes fall back to `clone`, which it can inspect). The mount
-    /// machinery (`mount`, `pivot_root`, `chroot`, ...) — only reachable by
-    /// unprivileged code inside a user namespace it owns — is denied too.
+    /// Deny creating or joining namespaces: on Landlock ABI 12+, namespace-
+    /// bearing `unshare`, `clone`, and `clone3` calls, plus `setns`, are
+    /// checked by Landlock and denied with `EPERM`; plain `clone3` calls stay
+    /// available. On older ABIs the namespace calls are filtered with `EPERM`,
+    /// and `clone3` with `ENOSYS` because seccomp cannot read its flags struct.
+    /// The mount machinery (`mount`, `pivot_root`, `chroot`, ...) — only
+    /// reachable by unprivileged code inside a user namespace it owns — is
+    /// denied too.
     #[default]
     Deny,
     /// Permit user-namespace creation and the mount machinery, which the

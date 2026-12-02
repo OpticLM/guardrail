@@ -97,9 +97,10 @@ pub struct SandboxConfig {
     pub linux_unix_sockets: Vec<PathBuf>,
     /// Linux-only user-namespace policy. Non-Linux backends ignore this field.
     ///
-    /// Enforced with seccomp by the Linux backend. Denied by default; allow it
-    /// only when the child runs its own nested sandbox (Chromium/Electron,
-    /// bubblewrap, rootless containers). See [`UserNamespacePolicy`].
+    /// Enforced with Landlock's namespace permission on ABI 12+ and with
+    /// seccomp on older Landlock ABIs. Denied by default; allow it only when
+    /// the child runs its own nested sandbox (Chromium/Electron, bubblewrap,
+    /// rootless containers). See [`UserNamespacePolicy`].
     pub linux_user_namespaces: UserNamespacePolicy,
     /// Linux-only opt-in: record this sandbox's denials in the host audit
     /// log. Non-Linux backends ignore this field.
@@ -112,7 +113,8 @@ pub struct SandboxConfig {
     /// `LANDLOCK_RESTRICT_SELF_LOG_NEW_EXEC_ON` on Landlock ABI v7 and newer
     /// (older kernels cannot log after `execve`), and the seccomp filters are
     /// installed with `SECCOMP_FILTER_FLAG_LOG`, except the `ENOSYS` fallback
-    /// filter, which every `clone3` attempt would flood. The kernel may still
+    /// filter, which covers every `clone3` attempt only below Landlock ABI 12.
+    /// The kernel may still
     /// suppress records: seccomp logging needs `CONFIG_AUDIT`, a boot-time
     /// audit setting that is not `audit=0`, and the action in
     /// `kernel.seccomp.actions_logged`; a Landlock `SYSCALL` record also needs

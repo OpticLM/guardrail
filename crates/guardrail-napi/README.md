@@ -1363,8 +1363,9 @@ dies of `SIGSYS`. SECCOMP records carry no `SYSCALL` record, so attribute them
 by `pid` and `exe`. The highest-precedence seccomp action decides whether a
 stacked filter denies; when filters return the same action, the newest filter
 wins and its logging flag decides. `KILL` actions are always logged. The
-filter that answers `clone3` and io_uring with `ENOSYS`, so that runtimes fall
-back to older syscalls, is never logged.
+filter that answers io_uring with `ENOSYS` — and answers `clone3` too below
+Landlock ABI 12 — is never logged. On ABI 12+, the Landlock domain handles
+namespace denials, including the namespace flags passed through `clone3`.
 
 The kernel writes no seccomp records when it boots with `audit=0`, lacks
 `CONFIG_AUDIT`, or the action is absent from
@@ -1479,7 +1480,7 @@ marked *ignored* is an honest no-op there.
 | `memoryLimitMb`, `cpuTimeLimitSecs`, `maxProcesses` | `setrlimit` — per-process caps, not tree-wide budgets; `maxProcesses` is `RLIMIT_NPROC`, counted per real UID and not enforced for privileged users | `setrlimit` — same per-process semantics as Linux | Job Object — aggregate budget for the whole process tree |
 | `env` | cleared, then set | cleared, then set | cleared, then set |
 | `linuxUnixSockets` | Landlock ABI v9+ host pathname Unix-socket grants, independent of `fs`; ignored on older ABIs | ignored | ignored |
-| `linuxUserNamespaces` | seccomp (namespace creation/joining + mount machinery); set `'allow'` only when the child runs its own sandbox (Chromium/Electron, bubblewrap, rootless containers) | ignored — no equivalent unprivileged facility | ignored — no equivalent unprivileged facility |
+| `linuxUserNamespaces` | Landlock namespace permission on ABI 12+, seccomp fallback below ABI 12; mount machinery remains seccomp-trapped when denied. Set `'allow'` only when the child runs its own sandbox (Chromium/Electron, bubblewrap, rootless containers) | ignored — no equivalent unprivileged facility | ignored — no equivalent unprivileged facility |
 | `linuxAuditDenials` | opt-in: Landlock (ABI v7+) and seccomp record their own denials in the kernel audit log; guardrail does not read the records or install audit rules (see [Auditing Denials](#auditing-denials)) | ignored | ignored |
 | `darwinSandboxProfiles` | ignored | trusted `.sb` policy imports that can grant access absent from `fs`/`network` | ignored |
 | `windowsCacheNamespace` | ignored | ignored | AppContainer/ACL cache key |

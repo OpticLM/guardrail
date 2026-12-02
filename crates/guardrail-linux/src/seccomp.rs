@@ -21,8 +21,9 @@
 //!
 //! * Kernel interfaces that legitimate tooling probes and must fall back from
 //!   gracefully — `bpf`, `perf_event_open`, `userfaultfd`, plus namespace
-//!   creation/joining under `UserNamespacePolicy::Deny` — fail with `EPERM`,
-//!   the same errno an unprivileged caller sees from a hardened kernel.
+//!   creation/joining under `UserNamespacePolicy::Deny` on Landlock ABI < 12 —
+//!   fail with `EPERM`, the same errno an unprivileged caller sees from a
+//!   hardened kernel.
 //!
 //! * io_uring is denied with `ENOSYS` unless the network policy is `Full`:
 //!   ring-submitted operations (`IORING_OP_SOCKET`,
@@ -30,10 +31,12 @@
 //!   io_uring available would bypass the socket rules. With `ENOSYS` — not
 //!   Trap — runtimes that probe io_uring for file I/O (libuv/Node,
 //!   tokio-uring) see a kernel without io_uring and fall back to plain
-//!   syscalls, which the other filters do govern. `clone3` joins this filter
-//!   under `UserNamespacePolicy::Deny`: its flags live in a struct seccomp
-//!   cannot read, and `ENOSYS` makes glibc and other runtimes fall back to
-//!   plain `clone`, whose flags the `EPERM` filter can inspect.
+//!   syscalls, which the other filters do govern. On Landlock ABI < 12,
+//!   `clone3` also joins this filter under `UserNamespacePolicy::Deny`: its
+//!   flags live in a struct seccomp cannot read, and `ENOSYS` makes glibc and
+//!   other runtimes fall back to plain `clone`, whose flags the `EPERM` filter
+//!   can inspect. ABI 12 and newer let Landlock inspect namespace use inside
+//!   the kernel, so `clone3` remains available.
 //!
 //! seccomp cannot see a socket fd's family, so under `OutboundOnly` the
 //! family-aware TCP and UDP bind restrictions live in the Landlock network
@@ -42,8 +45,8 @@
 //! When the policy opts in to auditing, every filter except the `ENOSYS` one
 //! is installed with
 //! `SECCOMP_FILTER_FLAG_LOG`, so the kernel records what it refuses. The
-//! `ENOSYS` filter stays silent: it only steers runtimes to their fallbacks,
-//! and glibc tries `clone3` on every thread and process creation.
+//! `ENOSYS` filter stays silent: it only steers runtimes to their fallbacks;
+//! below ABI 12, glibc tries `clone3` on every thread and process creation.
 
 use std::collections::BTreeMap;
 use std::convert::TryInto;
@@ -156,7 +159,7 @@ const _: () = assert!(
 );
 
 /// Build the seccomp filters for `config`, in installation order.
-pub(crate) fn build(config: &SandboxConfig) -> Result<Vec<Filter>> {
+pub(crate) fn build(config: &SandboxConfig, landlock_abi: i32) -> Result<Vec<Filter>> {
     let log = config.linux_audit_denials;
     let mut filters = Vec::new();
 
@@ -175,19 +178,19 @@ pub(crate) fn build(config: &SandboxConfig) -> Result<Vec<Filter>> {
 
     filters.push(Filter {
         program: compile(
-            probed_kernel_rules(config)?,
+            probed_kernel_rules(config, landlock_abi)?,
             SeccompAction::Errno(libc::EPERM as u32),
         )?,
         log,
     });
 
-    let enosys = enosys_rules(config);
+    let enosys = enosys_rules(config, landlock_abi);
     if !enosys.is_empty() {
         filters.push(Filter {
             program: compile(enosys, SeccompAction::Errno(libc::ENOSYS as u32))?,
             // Never logged: this filter only steers runtimes to their
-            // fallbacks, and glibc tries clone3 on every thread and process
-            // creation.
+            // fallbacks. On older Landlock ABIs, glibc also tries clone3 on
+            // every thread and process creation.
             log: false,
         });
     }
@@ -214,13 +217,14 @@ fn add_kernel_surface_rules(rules: &mut RuleMap, policy: UserNamespacePolicy) {
 }
 
 /// Rules mapped to `Errno(EPERM)`: kernel interfaces that legitimate tools
-/// probe, plus namespace creation/joining under `UserNamespacePolicy::Deny`.
-fn probed_kernel_rules(config: &SandboxConfig) -> Result<RuleMap> {
+/// probe, plus namespace creation/joining under `UserNamespacePolicy::Deny`
+/// when Landlock cannot mediate namespace use itself.
+fn probed_kernel_rules(config: &SandboxConfig, landlock_abi: i32) -> Result<RuleMap> {
     let mut rules = RuleMap::new();
     for &sys in PROBED_KERNEL_SYSCALLS {
         add_whole_syscall_rule(&mut rules, sys);
     }
-    if config.linux_user_namespaces == UserNamespacePolicy::Deny {
+    if config.linux_user_namespaces == UserNamespacePolicy::Deny && landlock_abi < 12 {
         let newuser = clone_newuser_rule()?;
         add_syscall_rule(&mut rules, libc::SYS_unshare, newuser.clone());
         add_syscall_rule(&mut rules, libc::SYS_clone, newuser);
@@ -248,7 +252,7 @@ fn clone_newuser_rule() -> Result<SeccompRule> {
 /// Rules mapped to `Errno(ENOSYS)`: whole syscalls whose operations the other
 /// filters cannot see, where `ENOSYS` makes runtimes fall back to plain
 /// syscalls that they can.
-fn enosys_rules(config: &SandboxConfig) -> RuleMap {
+fn enosys_rules(config: &SandboxConfig, landlock_abi: i32) -> RuleMap {
     let mut rules = RuleMap::new();
     // io_uring can recreate any denied socket operation, so it stays denied
     // unless the network policy is fully open.
@@ -260,7 +264,7 @@ fn enosys_rules(config: &SandboxConfig) -> RuleMap {
     // clone3's flags live in a struct seccomp cannot dereference; `ENOSYS`
     // sends glibc and other runtimes down their fallback to `clone`, whose
     // flags the EPERM filter inspects.
-    if config.linux_user_namespaces == UserNamespacePolicy::Deny {
+    if config.linux_user_namespaces == UserNamespacePolicy::Deny && landlock_abi < 12 {
         add_whole_syscall_rule(&mut rules, libc::SYS_clone3);
     }
     rules
@@ -421,7 +425,7 @@ mod tests {
 
     #[test]
     fn enosys_rules_cover_every_io_uring_syscall_number() {
-        let rules = enosys_rules(&SandboxConfig::default());
+        let rules = enosys_rules(&SandboxConfig::default(), 11);
 
         for &syscall in IO_URING_SYSCALLS {
             assert!(rules.contains_key(&syscall));
@@ -446,7 +450,7 @@ mod tests {
             (NetworkPolicy::OutboundOnly, true),
             (NetworkPolicy::Full, false),
         ] {
-            let rules = enosys_rules(&config(network, UserNamespacePolicy::Deny));
+            let rules = enosys_rules(&config(network, UserNamespacePolicy::Deny), 11);
             assert_eq!(
                 rules.contains_key(&libc::SYS_io_uring_setup),
                 denied,
@@ -514,7 +518,7 @@ mod tests {
 
     #[test]
     fn namespace_syscalls_follow_the_user_namespace_policy() {
-        let denied = probed_kernel_rules(&SandboxConfig::default()).expect("probed rules");
+        let denied = probed_kernel_rules(&SandboxConfig::default(), 11).expect("probed rules");
         assert!(denied.contains_key(&libc::SYS_unshare));
         assert!(denied.contains_key(&libc::SYS_clone));
         assert!(denied.contains_key(&libc::SYS_setns));
@@ -522,10 +526,11 @@ mod tests {
         // syscall: plain fork/thread clones stay allowed.
         assert!(!denied[&libc::SYS_unshare].is_empty());
         assert!(!denied[&libc::SYS_clone].is_empty());
-        assert!(enosys_rules(&SandboxConfig::default()).contains_key(&libc::SYS_clone3));
+        assert!(enosys_rules(&SandboxConfig::default(), 11).contains_key(&libc::SYS_clone3));
 
-        let allowed = probed_kernel_rules(&config(NetworkPolicy::Deny, UserNamespacePolicy::Allow))
-            .expect("probed rules");
+        let allowed =
+            probed_kernel_rules(&config(NetworkPolicy::Deny, UserNamespacePolicy::Allow), 11)
+                .expect("probed rules");
         for sys in [libc::SYS_unshare, libc::SYS_clone, libc::SYS_setns] {
             assert!(!allowed.contains_key(&sys));
         }
@@ -535,14 +540,26 @@ mod tests {
                 "probed denial must stay unconditional"
             );
         }
-        let enosys = enosys_rules(&config(NetworkPolicy::Deny, UserNamespacePolicy::Allow));
+        let enosys = enosys_rules(&config(NetworkPolicy::Deny, UserNamespacePolicy::Allow), 11);
         assert!(!enosys.contains_key(&libc::SYS_clone3));
+    }
+
+    #[test]
+    fn namespace_syscalls_move_to_landlock_on_abi_12() {
+        let config = SandboxConfig::default();
+        let rules = probed_kernel_rules(&config, 12).expect("probed rules");
+        for sys in [libc::SYS_unshare, libc::SYS_clone, libc::SYS_setns] {
+            assert!(!rules.contains_key(&sys));
+        }
+        let enosys = enosys_rules(&config, 12);
+        assert!(!enosys.contains_key(&libc::SYS_clone3));
+        assert!(enosys.contains_key(&libc::SYS_io_uring_setup));
     }
 
     #[test]
     fn most_permissive_config_still_installs_the_unconditional_filters() {
         let filters =
-            build(&config(NetworkPolicy::Full, UserNamespacePolicy::Allow)).expect("filters");
+            build(&config(NetworkPolicy::Full, UserNamespacePolicy::Allow), 12).expect("filters");
         // Trap (kernel surface) and EPERM (bpf/perf/userfaultfd) remain; the
         // EAFNOSUPPORT and ENOSYS filters have nothing to deny.
         assert_eq!(filters.len(), 2);
@@ -554,7 +571,7 @@ mod tests {
             linux_audit_denials: true,
             ..SandboxConfig::default()
         };
-        let filters = build(&audited).expect("filters");
+        let filters = build(&audited, 11).expect("filters");
         // Trap, EAFNOSUPPORT, EPERM, ENOSYS under the default policy.
         assert_eq!(filters.len(), 4);
         let (enosys, logged) = filters.split_last().expect("filters");
@@ -564,7 +581,7 @@ mod tests {
 
     #[test]
     fn no_filter_is_logged_by_default() {
-        let filters = build(&SandboxConfig::default()).expect("filters");
+        let filters = build(&SandboxConfig::default(), 11).expect("filters");
         assert!(filters.iter().all(|filter| !filter.log));
     }
 }

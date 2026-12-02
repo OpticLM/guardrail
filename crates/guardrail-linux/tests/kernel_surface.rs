@@ -83,12 +83,14 @@ fn kexec_load_is_trapped_at_both_user_namespace_levels() {
 
 #[test]
 fn user_namespace_creation_is_denied_gracefully_by_default() {
-    // Exit 3, not SIGSYS: the denial is Errno(EPERM) so sandbox-aware
-    // programs probing user namespaces fall back instead of dying.
+    // Exit 3, not SIGSYS: the denial is an errno from Landlock on ABI 12+
+    // and from seccomp on older ABIs, so sandbox-aware programs can fall back
+    // instead of dying.
+    let abi = common::landlock_abi();
     assert_eq!(
         status(&common::base(), &["unshare-user"]).code(),
         Some(3),
-        "unshare(CLONE_NEWUSER) must fail with an errno under the default policy"
+        "unshare(CLONE_NEWUSER) must fail with an errno under the default policy on ABI {abi}"
     );
 }
 
@@ -125,11 +127,12 @@ fn bpf_is_denied_gracefully() {
 }
 
 #[test]
-fn fork_survives_the_clone3_denial() {
-    // clone3 is denied with ENOSYS under the default policy; glibc must fall
-    // back to plain clone(2) for fork to keep working.
+fn fork_survives_namespace_restrictions() {
+    // Below ABI 12, clone3 is denied with ENOSYS and glibc falls back to plain
+    // clone(2). On ABI 12+, clone3 reaches Landlock, which only denies
+    // namespace-bearing flags. Either path must leave fork working.
     assert!(
         allowed(&common::base(), &["fork"]),
-        "fork must keep working while clone3 is denied"
+        "fork must keep working under the namespace restriction"
     );
 }

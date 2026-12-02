@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 
 use landlock::{ABI, Access, AccessFs, BitFlags, make_bitflags};
 
-use guardrail_core::{Error, FsAccess, NetworkPolicy, Result};
+use guardrail_core::{Error, FsAccess, NetworkPolicy, Result, UserNamespacePolicy};
 
 use crate::{ipc, net, ns};
 
@@ -41,12 +41,17 @@ use crate::{ipc, net, ns};
 const LANDLOCK_RULE_PATH_BENEATH: libc::c_uint = 1;
 const LANDLOCK_RULE_NET_PORT: libc::c_uint = 2;
 const PRIVATE_IPC_ACCESS_FS: u64 = 0x3ffe;
+const LANDLOCK_PERMISSION_NAMESPACE_USE: u64 = 1 << 0;
 
 #[repr(C)]
 struct LandlockRulesetAttr {
     handled_access_fs: u64,
     handled_access_net: u64,
     scoped: u64,
+    quiet_access_fs: u64,
+    quiet_access_net: u64,
+    quiet_scoped: u64,
+    handled_permissions: u64,
 }
 
 #[repr(C)]
@@ -225,6 +230,16 @@ pub(crate) const fn restrict_self_flags(audited: bool, abi: i32) -> libc::c_uint
     }
 }
 
+/// ABI 12 adds category permissions after the three fields used by older
+/// kernels. With no namespace rule, a handled namespace permission denies
+/// every namespace type by default.
+pub(crate) const fn handled_permissions(policy: UserNamespacePolicy, abi: i32) -> u64 {
+    match policy {
+        UserNamespacePolicy::Deny if abi >= 12 => LANDLOCK_PERMISSION_NAMESPACE_USE,
+        _ => 0,
+    }
+}
+
 /// A Landlock ruleset built in the parent with all host-path rules. The child
 /// adds only its newly mounted private IPC filesystems before enforcement.
 #[derive(Debug)]
@@ -380,13 +395,15 @@ impl PreparedRuleset {
 /// Every handled bit is selected for the runtime ABI before the ruleset is
 /// created. Landlock rejects a ruleset containing a bit newer than the kernel
 /// with `EINVAL`; in particular, regular filesystem grants never receive the
-/// ABI v9 `RESOLVE_UNIX` bit.
+/// ABI v9 `RESOLVE_UNIX` bit. ABI 12 namespace restrictions use the extended
+/// ruleset attribute; older kernels receive only its three-field prefix.
 ///
 /// [`pre_exec` contract]: std::os::unix::process::CommandExt::pre_exec
 pub(crate) fn prepare(
     rules: &CompiledRules,
     network: NetworkPolicy,
     ipc_policy: &ipc::Policy,
+    user_namespaces: UserNamespacePolicy,
 ) -> Result<PreparedRuleset> {
     // Pin ABI v2 (Linux 5.19+): its `Refer` right is required for write
     // grants to honor cross-directory rename and link, which the portable
@@ -400,14 +417,25 @@ pub(crate) fn prepare(
         handled_access_fs: AccessFs::from_all(fs_abi).bits() | ipc_policy.handled_access_fs(),
         handled_access_net,
         scoped: ipc_policy.scoped(),
+        quiet_access_fs: 0,
+        quiet_access_net: 0,
+        quiet_scoped: 0,
+        handled_permissions: handled_permissions(user_namespaces, abi),
+    };
+    let attr_size = if abi >= 12 {
+        size_of::<LandlockRulesetAttr>()
+    } else {
+        3 * size_of::<u64>()
     };
     // SAFETY: attr has the stable Landlock UAPI layout and every access bit
-    // was selected for the runtime ABI above. Later quiet fields are zero.
+    // was selected for the runtime ABI above. Older kernels receive only the
+    // three-field prefix they understand; newer kernels receive zero quiet
+    // fields and the ABI 12 permission bit.
     let fd = unsafe {
         libc::syscall(
             libc::SYS_landlock_create_ruleset,
             &attr,
-            size_of::<LandlockRulesetAttr>(),
+            attr_size,
             0 as libc::c_uint,
         )
     };
@@ -1040,6 +1068,17 @@ mod tests {
         assert_eq!(restrict_self_flags(true, 6), 0);
         assert_eq!(restrict_self_flags(true, 7), 1 << 1);
         assert_eq!(restrict_self_flags(true, 12), 1 << 1);
+    }
+
+    #[test]
+    fn namespace_permission_is_abi_gated() {
+        assert_eq!(size_of::<LandlockRulesetAttr>(), 7 * size_of::<u64>());
+        assert_eq!(handled_permissions(UserNamespacePolicy::Deny, 11), 0);
+        assert_eq!(
+            handled_permissions(UserNamespacePolicy::Deny, 12),
+            LANDLOCK_PERMISSION_NAMESPACE_USE
+        );
+        assert_eq!(handled_permissions(UserNamespacePolicy::Allow, 12), 0);
     }
 
     fn c(path: &Path) -> CString {

@@ -34,7 +34,7 @@ impl LinuxBackend {
         let landlock_abi = ipc_policy.abi();
         net::handled_access(config.network, landlock_abi)?;
         let landlock_flags = fs::restrict_self_flags(config.linux_audit_denials, landlock_abi);
-        let seccomp_filters = seccomp::build(&config)?;
+        let seccomp_filters = seccomp::build(&config, landlock_abi)?;
         Ok(Self {
             config,
             fs_rules,
@@ -65,7 +65,12 @@ impl Backend for LinuxBackend {
         // adds only its freshly mounted private IPC filesystems.
         let limits = self.config.limits;
         let landlock_flags = self.landlock_flags;
-        let landlock_ruleset = fs::prepare(&self.fs_rules, self.config.network, &self.ipc_policy)?;
+        let landlock_ruleset = fs::prepare(
+            &self.fs_rules,
+            self.config.network,
+            &self.ipc_policy,
+            self.config.linux_user_namespaces,
+        )?;
         let seccomp_filters = self.seccomp_filters.clone();
         let mut namespace = ns::PreparedNamespace::new(&self.fs_rules.mount_plan);
 
