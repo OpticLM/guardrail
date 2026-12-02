@@ -206,7 +206,7 @@ fn outbound_only_udp_bind_is_best_effort_by_exact_abi() {
 }
 
 #[test]
-fn outbound_only_network_layer_does_not_narrow_filesystem_refer() {
+fn outbound_only_network_rights_do_not_narrow_filesystem_refer() {
     let dir = tempfile::tempdir().expect("tempdir");
     let source_dir = dir.path().join("source");
     let destination_dir = dir.path().join("destination");
@@ -233,7 +233,7 @@ fn outbound_only_network_layer_does_not_narrow_filesystem_refer() {
                 destination.to_str().expect("UTF-8 destination"),
             ],
         ),
-        "the network-only Landlock layer must preserve cross-directory rename granted by FsAccess"
+        "the combined Landlock domain must preserve cross-directory rename granted by FsAccess"
     );
 }
 

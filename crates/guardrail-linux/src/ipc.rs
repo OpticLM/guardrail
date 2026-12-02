@@ -5,9 +5,8 @@
 //! `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` right. This keeps the runtime ABI query
 //! exact instead of letting the crate cap newer kernels at v7.
 
-use std::mem::size_of;
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
-use std::path::{Path, PathBuf};
+use std::os::fd::{AsFd, AsRawFd};
+use std::path::PathBuf;
 
 use guardrail_core::{Error, Result, SandboxConfig};
 use landlock::PathFd;
@@ -16,24 +15,9 @@ use crate::fs::PreparedRuleset;
 
 // Stable values from include/uapi/linux/landlock.h.
 const LANDLOCK_CREATE_RULESET_VERSION: libc::c_uint = 1 << 0;
-const LANDLOCK_RULE_PATH_BENEATH: libc::c_uint = 1;
-const LANDLOCK_ACCESS_FS_REFER: u64 = 1 << 13;
 const LANDLOCK_ACCESS_FS_RESOLVE_UNIX: u64 = 1 << 16;
 const LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
 const LANDLOCK_SCOPE_SIGNAL: u64 = 1 << 1;
-
-#[repr(C)]
-struct LandlockRulesetAttr {
-    handled_access_fs: u64,
-    handled_access_net: u64,
-    scoped: u64,
-}
-
-#[repr(C, packed)]
-struct LandlockPathBeneathAttr {
-    allowed_access: u64,
-    parent_fd: libc::c_int,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AbiFeatures {
@@ -73,53 +57,48 @@ impl Policy {
         Self { abi, unix_sockets }
     }
 
-    /// Build a per-spawn ruleset in the parent. ABI v2-v5 need no IPC
-    /// ruleset; ABI v6-v8 scope abstract sockets and signals; ABI v9+ also
-    /// handles pathname socket resolution and installs explicit grants.
-    pub(crate) fn prepare(&self) -> Result<Option<PreparedRuleset>> {
+    pub(crate) fn abi(&self) -> i32 {
+        self.abi
+    }
+
+    /// Filesystem access handled by the combined ruleset. ABI v9 adds
+    /// pathname Unix-socket resolution; older kernels must not receive that
+    /// unknown bit.
+    pub(crate) fn handled_access_fs(&self) -> u64 {
         let features = features_for_abi(self.abi);
-        if !features.scope_abstract_unix_socket {
-            return Ok(None);
+        if features.resolve_pathname_unix_socket {
+            LANDLOCK_ACCESS_FS_RESOLVE_UNIX
+        } else {
+            0
+        }
+    }
+
+    /// Scopes handled by the combined ruleset. ABI v6 introduced the two
+    /// scopes; passing them to an older kernel would fail the ruleset create.
+    pub(crate) fn scoped(&self) -> u64 {
+        if features_for_abi(self.abi).scope_abstract_unix_socket {
+            LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET | LANDLOCK_SCOPE_SIGNAL
+        } else {
+            0
+        }
+    }
+
+    /// Add explicit pathname Unix-socket grants to the combined ruleset.
+    pub(crate) fn add_rules(&self, ruleset: &PreparedRuleset) -> Result<()> {
+        if !features_for_abi(self.abi).resolve_pathname_unix_socket {
+            return Ok(());
         }
 
-        let attr = LandlockRulesetAttr {
-            // REFER is historical: every Landlock layer denies it by default,
-            // even if omitted here. Handle and grant it at `/` below so this
-            // IPC-only layer does not narrow the existing filesystem policy.
-            handled_access_fs: LANDLOCK_ACCESS_FS_REFER
-                | if features.resolve_pathname_unix_socket {
-                    LANDLOCK_ACCESS_FS_RESOLVE_UNIX
-                } else {
-                    0
-                },
-            handled_access_net: 0,
-            scoped: LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET | LANDLOCK_SCOPE_SIGNAL,
-        };
-        // SAFETY: attr has the stable three-u64 UAPI prefix used since ABI v6;
-        // later kernels accept this shorter structure with later fields zero.
-        let fd = unsafe {
-            libc::syscall(
-                libc::SYS_landlock_create_ruleset,
-                &attr,
-                size_of::<LandlockRulesetAttr>(),
-                0 as libc::c_uint,
-            )
-        };
-        if fd < 0 {
-            return Err(Error::confinement(
-                "landlock IPC",
-                std::io::Error::last_os_error(),
-            ));
-        }
-        // SAFETY: a successful landlock_create_ruleset returns a new owned fd.
-        let fd = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
-
-        add_path_grant(&fd, Path::new("/"), LANDLOCK_ACCESS_FS_REFER)?;
         for path in &self.unix_sockets {
-            add_path_grant(&fd, path, LANDLOCK_ACCESS_FS_RESOLVE_UNIX)?;
+            let path_fd =
+                PathFd::new(path).map_err(|e| Error::confinement("landlock IPC path", e))?;
+            ruleset.add_path_rule(
+                path_fd.as_fd().as_raw_fd(),
+                LANDLOCK_ACCESS_FS_RESOLVE_UNIX,
+                "landlock IPC path",
+            )?;
         }
-
-        Ok(Some(PreparedRuleset::new(fd)))
+        Ok(())
     }
 }
 
@@ -129,7 +108,7 @@ pub(crate) fn query_abi() -> Result<i32> {
     let abi = unsafe {
         libc::syscall(
             libc::SYS_landlock_create_ruleset,
-            std::ptr::null::<LandlockRulesetAttr>(),
+            std::ptr::null::<libc::c_void>(),
             0,
             LANDLOCK_CREATE_RULESET_VERSION,
         )
@@ -141,32 +120,6 @@ pub(crate) fn query_abi() -> Result<i32> {
         ));
     }
     Ok(abi as i32)
-}
-
-fn add_path_grant(ruleset_fd: &OwnedFd, path: &Path, allowed_access: u64) -> Result<()> {
-    let path_fd = PathFd::new(path).map_err(|e| Error::confinement("landlock IPC path", e))?;
-    let attr = LandlockPathBeneathAttr {
-        allowed_access,
-        parent_fd: path_fd.as_fd().as_raw_fd(),
-    };
-    // SAFETY: both descriptors are live, attr has the packed UAPI layout, and
-    // flags must be zero for ABI v9 path-beneath grants.
-    let rc = unsafe {
-        libc::syscall(
-            libc::SYS_landlock_add_rule,
-            ruleset_fd.as_raw_fd(),
-            LANDLOCK_RULE_PATH_BENEATH,
-            &attr,
-            0 as libc::c_uint,
-        )
-    };
-    if rc != 0 {
-        return Err(Error::confinement(
-            "landlock IPC path",
-            std::io::Error::last_os_error(),
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

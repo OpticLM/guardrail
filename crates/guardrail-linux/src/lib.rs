@@ -110,10 +110,10 @@
 //!
 //! # Landlock ABI behavior
 //!
-//! Every spawn also enters its own Landlock domain for the IPC operations the
-//! running kernel can mediate. Abstract-socket and signal scoping, pathname
-//! sockets, and UDP bind are deliberately best-effort across ABI versions.
-//! TCP bind is the exception:
+//! Every spawn also enters one Landlock domain combining filesystem rules with
+//! the IPC and network operations the running kernel can mediate.
+//! Abstract-socket and signal scoping, pathname sockets, and UDP bind are
+//! deliberately best-effort across ABI versions. TCP bind is the exception:
 //! `OutboundOnly` fails closed on ABI v2-v3 because that policy's explicit
 //! bind guarantee cannot be enforced there.
 //!
@@ -135,7 +135,7 @@
 //! access independently of `FsAccess`. Granting a socket therefore trusts the
 //! service and the capabilities it may send. The raw stable ABI v9 UAPI is
 //! used because this crate's `landlock` dependency currently models through
-//! ABI v7. The network layer likewise uses ABI v10's stable raw
+//! ABI v7. The network rules likewise use ABI v10's stable raw
 //! `LANDLOCK_ACCESS_NET_BIND_UDP` and network-port rule layout.
 //!
 //! Unix-socket creation and `socketpair` are available. Same-domain pathname
@@ -145,9 +145,9 @@
 //!
 //! # OutboundOnly residual TCP listener
 //!
-//! `NetworkPolicy::OutboundOnly` uses a second Landlock ruleset handling
-//! `BindTcp` with no TCP port rules. On ABI v4+, every explicit TCP `bind(2)`
-//! therefore fails with `EACCES`, while outbound `connect(2)` and Unix-domain
+//! `NetworkPolicy::OutboundOnly` adds `BindTcp` to that same Landlock ruleset
+//! without any TCP port rules. On ABI v4+, every explicit TCP `bind(2)` therefore
+//! fails with `EACCES`, while outbound `connect(2)` and Unix-domain
 //! `bind`/`listen` remain untouched. `listen(2)` on an unbound TCP socket is
 //! intentionally preserved as an ephemeral-listener residual: the kernel
 //! implicitly selects a local port without passing through explicit
@@ -182,15 +182,14 @@
 //! Guardrail does not read or expose denial logs. With
 //! `SandboxConfig::linux_audit_denials`, it asks Landlock and seccomp to
 //! write their own denial records; no marker or host audit rule is installed.
-//! Each Landlock domain is created with
+//! The Landlock domain is created with
 //! `LANDLOCK_RESTRICT_SELF_LOG_NEW_EXEC_ON` on ABI v7 and newer (older kernels
 //! cannot log after `execve`). Without that flag, a Landlock domain can still
 //! log a denial made before `execve` completes, such as refusing to execute
-//! the program itself. Each spawn creates up to three domains (filesystem,
-//! the `OutboundOnly` network layer, and IPC), each with its own `domain=` id.
-//! A `LANDLOCK_ACCESS` record names the youngest domain that denied, and the
-//! `denials=` total counts only denials for which that domain was the youngest
-//! one that denied.
+//! the program itself. Each spawn has one `domain=` id shared by filesystem,
+//! network, and IPC Landlock denials. A `LANDLOCK_ACCESS` record names the
+//! youngest domain that denied, and the `denials=` total counts only denials
+//! for which that domain was the youngest one that denied.
 //!
 //! A Landlock record comes with its `SYSCALL` record only when the task has an
 //! audit context: auditing was enabled when the task forked and no

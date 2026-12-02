@@ -15,3 +15,12 @@ ruleset with one `landlock_restrict_self`.
   `EINVAL`.
 - Comments saying every layer implicitly denies `REFER` are stale from v7.4:
   only layers that handle some filesystem right do.
+
+## Outcome
+
+Implemented 2026-12-02. The Linux backend now assembles filesystem grants,
+`OutboundOnly` network rights, ABI-selected IPC scopes, and pathname Unix-
+socket grants into one ABI-gated `landlock_ruleset_attr`. Each spawn adds its
+private IPC mounts and calls `landlock_restrict_self` exactly once. The old
+network and IPC ruleset layers, their compensating `REFER` grants, and stale
+multi-domain audit documentation were removed.

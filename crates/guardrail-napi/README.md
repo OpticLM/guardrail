@@ -1343,10 +1343,11 @@ type=UNKNOWN[1424] msg=audit(1795442357.518:33): domain=1c9475220 status=dealloc
 `status=allocated` record is written with a domain's first logged denial. Its
 `pid` is the pid of the child `spawn` returned, because guardrail creates the
 domain in the forked child before `execve`; its `exe` and `comm` are
-therefore your host application's. Each spawn creates up to three Landlock
-domains, each with its own `domain=` id: filesystem, network (`outbound-only`
-only), and IPC. The accompanying `SYSCALL` record is conditional on the
-task's audit context, as described above.
+therefore your host application's. Each spawn creates one Landlock domain
+covering filesystem, network (`outbound-only` only), and IPC rules, so all
+Landlock records for that spawn share one `domain=` id. The accompanying
+`SYSCALL` record is conditional on the task's audit context, as described
+above.
 
 A socket of a denied address family produced this record:
 

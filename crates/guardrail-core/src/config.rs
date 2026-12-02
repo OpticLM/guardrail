@@ -108,7 +108,7 @@ pub struct SandboxConfig {
     /// their own denials. Guardrail does not install host audit rules or add a
     /// process marker.
     ///
-    /// Each Landlock domain is created with
+    /// The Landlock domain is created with
     /// `LANDLOCK_RESTRICT_SELF_LOG_NEW_EXEC_ON` on Landlock ABI v7 and newer
     /// (older kernels cannot log after `execve`), and the seccomp filters are
     /// installed with `SECCOMP_FILTER_FLAG_LOG`, except the `ENOSYS` fallback

@@ -9,7 +9,6 @@ pub struct LinuxBackend {
     config: SandboxConfig,
     fs_rules: fs::CompiledRules,
     ipc_policy: ipc::Policy,
-    net_ruleset: Option<fs::PreparedRuleset>,
     landlock_flags: libc::c_uint,
     seccomp_filters: Vec<seccomp::Filter>,
 }
@@ -32,14 +31,14 @@ impl LinuxBackend {
         let fs_rules = fs::compile(&config.fs)?;
         ns::probe_namespace_support()?;
         let ipc_policy = ipc::Policy::new(&config)?;
-        let net_ruleset = net::prepare(&config)?;
-        let landlock_flags = fs::restrict_self_flags(config.linux_audit_denials, ipc::query_abi()?);
+        let landlock_abi = ipc_policy.abi();
+        net::handled_access(config.network, landlock_abi)?;
+        let landlock_flags = fs::restrict_self_flags(config.linux_audit_denials, landlock_abi);
         let seccomp_filters = seccomp::build(&config)?;
         Ok(Self {
             config,
             fs_rules,
             ipc_policy,
-            net_ruleset,
             landlock_flags,
             seccomp_filters,
         })
@@ -59,20 +58,14 @@ impl Backend for LinuxBackend {
         command.envs(&self.config.env);
 
         // Everything the child needs crosses the fork as plain bytes or file
-        // descriptors prepared here in the parent: all host-path Landlock
-        // rules (rule compilation, PathFd opens, add_rule) are built before
+        // descriptors prepared here in the parent: all Landlock rules
+        // (filesystem, network, and host-socket grants) are built before
         // fork(), the BPF programs were compiled in `new`, and the namespace
         // plan is CStrings and fixed buffers compiled in `new`. The child
-        // adds only its freshly mounted private IPC filesystems to Landlock.
+        // adds only its freshly mounted private IPC filesystems.
         let limits = self.config.limits;
         let landlock_flags = self.landlock_flags;
-        let landlock_ruleset = fs::prepare(&self.fs_rules)?;
-        let ipc_ruleset = self.ipc_policy.prepare()?;
-        let net_ruleset = self
-            .net_ruleset
-            .as_ref()
-            .map(fs::PreparedRuleset::try_clone)
-            .transpose()?;
+        let landlock_ruleset = fs::prepare(&self.fs_rules, self.config.network, &self.ipc_policy)?;
         let seccomp_filters = self.seccomp_filters.clone();
         let mut namespace = ns::PreparedNamespace::new(&self.fs_rules.mount_plan);
 
@@ -101,27 +94,11 @@ impl Backend for LinuxBackend {
                 rlimit::apply(&limits)?;
 
                 // (4) Grant the newly mounted private IPC filesystems in this
-                //     spawn's parent-built Landlock ruleset, then enforce it.
-                //     Their host counterparts are already hidden and are
+                //     spawn's one parent-built Landlock ruleset, then enforce
+                //     it. Their host counterparts are already hidden and are
                 //     never referenced by these rules.
                 landlock_ruleset.allow_private_ipc()?;
                 landlock_ruleset.restrict_self(landlock_flags)?;
-
-                // (4b) Network confinement for OutboundOnly: a second
-                //     parent-built Landlock layer denies explicit TCP bind
-                //     and, on ABI v10+, fixed UDP bind (see crate::net).
-                if let Some(net_ruleset) = &net_ruleset {
-                    net_ruleset.restrict_self(landlock_flags)?;
-                }
-
-                // (4c) Create the sandbox's IPC domain. On ABI v6+ this
-                //     scopes abstract Unix sockets and signals; on ABI v9+
-                //     it additionally mediates host pathname Unix sockets.
-                //     Applying this layer last keeps every process and socket
-                //     the child creates within the same or a nested domain.
-                if let Some(ipc_ruleset) = &ipc_ruleset {
-                    ipc_ruleset.restrict_self(landlock_flags)?;
-                }
 
                 // (5) Descriptor hygiene: mark everything above stderr
                 //     close-on-exec. Runs after the steps above so descriptors

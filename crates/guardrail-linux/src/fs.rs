@@ -25,23 +25,35 @@
 
 use std::collections::BTreeSet;
 use std::ffi::{CStr, CString};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::mem::size_of;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use landlock::{
-    ABI, Access, AccessFs, BitFlags, CompatLevel, Compatible, PathBeneath, Ruleset, RulesetAttr,
-    RulesetCreated, RulesetCreatedAttr, make_bitflags,
-};
+use landlock::{ABI, Access, AccessFs, BitFlags, make_bitflags};
 
-use guardrail_core::{Error, FsAccess, Result};
+use guardrail_core::{Error, FsAccess, NetworkPolicy, Result};
 
-use crate::ns;
+use crate::{ipc, net, ns};
 
 // Stable Landlock UAPI values through ABI v2. The private IPC-mount rules
 // allow every V2 read/write/create/remove/refer right, but not Execute.
 const LANDLOCK_RULE_PATH_BENEATH: libc::c_uint = 1;
+const LANDLOCK_RULE_NET_PORT: libc::c_uint = 2;
 const PRIVATE_IPC_ACCESS_FS: u64 = 0x3ffe;
+
+#[repr(C)]
+struct LandlockRulesetAttr {
+    handled_access_fs: u64,
+    handled_access_net: u64,
+    scoped: u64,
+}
+
+#[repr(C)]
+struct LandlockNetPortAttr {
+    allowed_access: u64,
+    port: u64,
+}
 
 #[repr(C, packed)]
 struct LandlockPathBeneathAttr {
@@ -225,14 +237,63 @@ impl PreparedRuleset {
         Self { fd }
     }
 
-    /// Duplicate the ruleset descriptor so an owned copy can move into a
-    /// per-spawn `pre_exec` closure.
-    pub(crate) fn try_clone(&self) -> Result<Self> {
-        let fd = self
-            .fd
-            .try_clone()
-            .map_err(|e| Error::confinement("landlock", e))?;
-        Ok(Self { fd })
+    /// Add a path-beneath rule while the ruleset is still being assembled in
+    /// the parent. The descriptor identifies the pinned inode or a parent
+    /// opened for a socket grant; no path is re-resolved here.
+    pub(crate) fn add_path_rule(
+        &self,
+        parent_fd: RawFd,
+        allowed_access: u64,
+        stage: &'static str,
+    ) -> Result<()> {
+        let attr = LandlockPathBeneathAttr {
+            allowed_access,
+            parent_fd,
+        };
+        // SAFETY: both descriptors are live, attr has the packed path-beneath
+        // UAPI layout, and flags must be zero.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_add_rule,
+                self.fd.as_raw_fd(),
+                LANDLOCK_RULE_PATH_BENEATH,
+                &attr,
+                0 as libc::c_uint,
+            )
+        };
+        if rc != 0 {
+            return Err(Error::confinement(stage, std::io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+
+    /// Add a network-port rule while the ruleset is still being assembled in
+    /// the parent.
+    pub(crate) fn add_net_port(
+        &self,
+        allowed_access: u64,
+        port: u64,
+        stage: &'static str,
+    ) -> Result<()> {
+        let attr = LandlockNetPortAttr {
+            allowed_access,
+            port,
+        };
+        // SAFETY: the ruleset descriptor is live, attr has the stable
+        // network-port UAPI layout, and flags must be zero.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_add_rule,
+                self.fd.as_raw_fd(),
+                LANDLOCK_RULE_NET_PORT,
+                &attr,
+                0 as libc::c_uint,
+            )
+        };
+        if rc != 0 {
+            return Err(Error::confinement(stage, std::io::Error::last_os_error()));
+        }
+        Ok(())
     }
 
     /// Add the child-private `/dev/mqueue` and `/dev/shm` hierarchies to this
@@ -307,75 +368,80 @@ impl PreparedRuleset {
     }
 }
 
-/// Build a Landlock ruleset for compiled host paths in the parent before
-/// `fork()`. The child adds its private IPC filesystems with raw syscalls, then
-/// enforces the result with [`PreparedRuleset::restrict_self`]. Building
-/// everything else here keeps allocation, host-path opening, and error
-/// formatting out of the `pre_exec` closure, which the [`pre_exec` contract]
-/// requires under multithreaded parents such as Node.
+/// Build the one Landlock ruleset for a spawn in the parent before `fork()`.
+/// The descriptor combines filesystem grants, optional network bind rights,
+/// and the ABI-selected IPC scopes. The child adds its private IPC
+/// filesystems with raw syscalls, then enforces the result with
+/// [`PreparedRuleset::restrict_self`]. Building everything else here keeps
+/// allocation, host-path opening, and error formatting out of the
+/// `pre_exec` closure, which the [`pre_exec` contract] requires under
+/// multithreaded parents such as Node.
 ///
-/// Fails closed: on a kernel that cannot enforce Landlock, `handle_access`
-/// errors under [`CompatLevel::HardRequirement`] and the spawn is aborted
-/// rather than running the child unconfined. `LinuxBackend::new` already
-/// refuses to construct a backend on such kernels, so the checks here are
-/// defense in depth.
+/// Every handled bit is selected for the runtime ABI before the ruleset is
+/// created. Landlock rejects a ruleset containing a bit newer than the kernel
+/// with `EINVAL`; in particular, regular filesystem grants never receive the
+/// ABI v9 `RESOLVE_UNIX` bit.
 ///
 /// [`pre_exec` contract]: std::os::unix::process::CommandExt::pre_exec
-pub(crate) fn prepare(rules: &CompiledRules) -> Result<PreparedRuleset> {
+pub(crate) fn prepare(
+    rules: &CompiledRules,
+    network: NetworkPolicy,
+    ipc_policy: &ipc::Policy,
+) -> Result<PreparedRuleset> {
     // Pin ABI v2 (Linux 5.19+): its `Refer` right is required for write
     // grants to honor cross-directory rename and link, which the portable
     // `WriteAllow` contract promises (issue #24). Kernels without v2 fail the
     // hard requirement below and in `support::probe_required_features` —
     // they are unsupported rather than silently less capable.
-    let abi = ABI::V2;
+    let fs_abi = ABI::V2;
+    let abi = ipc_policy.abi();
+    let handled_access_net = net::handled_access(network, abi)?;
+    let attr = LandlockRulesetAttr {
+        handled_access_fs: AccessFs::from_all(fs_abi).bits() | ipc_policy.handled_access_fs(),
+        handled_access_net,
+        scoped: ipc_policy.scoped(),
+    };
+    // SAFETY: attr has the stable Landlock UAPI layout and every access bit
+    // was selected for the runtime ABI above. Later quiet fields are zero.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            &attr,
+            size_of::<LandlockRulesetAttr>(),
+            0 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(Error::confinement(
+            "landlock",
+            std::io::Error::last_os_error(),
+        ));
+    }
+    // SAFETY: a successful landlock_create_ruleset returns a new owned fd.
+    let ruleset = PreparedRuleset::new(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) });
 
-    let mut ruleset = Ruleset::default()
-        // Error out instead of the default silent best-effort downgrade when
-        // the kernel cannot handle the requested access rights.
-        .set_compatibility(CompatLevel::HardRequirement)
-        // We mediate ALL filesystem access rights: anything not granted below
-        // is denied.
-        .handle_access(AccessFs::from_all(abi))
-        .map_err(|e| Error::confinement("landlock", e))?
-        .create()
-        .map_err(|e| Error::confinement("landlock", e))?
-        // Per-path rules go back to best-effort: for a non-directory path the
-        // crate downgrades the rule to the file-legitimate subset (e.g. drops
-        // ReadDir from a file grant). That grants strictly fewer rights, never
-        // more, so it cannot fail open — while HardRequirement would reject
-        // every rule targeting an individual file.
-        .set_compatibility(CompatLevel::BestEffort);
-
-    ruleset = add_pinned_rules(
-        ruleset,
+    add_pinned_rules(
+        &ruleset,
         &rules.pins,
         &rules.read_paths,
-        access_for_right(FsRight::Read, abi),
+        access_for_right(FsRight::Read, fs_abi),
     )?;
-    ruleset = add_pinned_rules(
-        ruleset,
+    add_pinned_rules(
+        &ruleset,
         &rules.pins,
         &rules.write_paths,
-        access_for_right(FsRight::Write, abi),
+        access_for_right(FsRight::Write, fs_abi),
     )?;
-    ruleset = add_pinned_rules(
-        ruleset,
+    add_pinned_rules(
+        &ruleset,
         &rules.pins,
         &rules.execute_paths,
-        access_for_right(FsRight::Execute, abi),
+        access_for_right(FsRight::Execute, fs_abi),
     )?;
+    ipc_policy.add_rules(&ruleset)?;
+    net::add_rules(&ruleset, network, abi)?;
 
-    // With every V2 right hard-required above, a created ruleset always
-    // carries a real descriptor; `None` means the crate downgraded to a dummy
-    // ruleset that would enforce nothing — refuse to run the child.
-    let fd = Option::<OwnedFd>::from(ruleset).ok_or_else(|| {
-        Error::Unsupported(
-            "Landlock ruleset is not enforced on this kernel; refusing to run \
-             the child without filesystem confinement"
-                .into(),
-        )
-    })?;
-    Ok(PreparedRuleset { fd })
+    Ok(ruleset)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -900,24 +966,41 @@ fn mount_cstring(path: &Path) -> Result<CString> {
 }
 
 /// Grant `access` beneath each allow root, identifying the root by its pinned
-/// descriptor rather than re-opening its path. `PathBeneath` only borrows the
-/// descriptor, so the pin stays owned by [`CompiledRules`] and usable by the
-/// next spawn.
+/// descriptor rather than re-opening its path. Non-directory pins receive the
+/// subset of rights valid for files, matching Landlock's path-beneath rule
+/// compatibility behavior without relying on a second ruleset object.
 fn add_pinned_rules(
-    mut ruleset: RulesetCreated,
+    ruleset: &PreparedRuleset,
     pins: &[Pin],
     paths: &BTreeSet<PathBuf>,
     access: BitFlags<AccessFs>,
-) -> Result<RulesetCreated> {
+) -> Result<()> {
     for path in paths {
         let pin = pins
             .get(pin_index(pins, path))
             .expect("pin_index returns an in-range index");
-        ruleset = ruleset
-            .add_rule(PathBeneath::new(&pin.fd, access))
-            .map_err(|err| Error::confinement("landlock", err))?;
+        let access = if is_directory(&pin.fd)? {
+            access
+        } else {
+            access & make_bitflags!(AccessFs::{ReadFile | WriteFile | Execute})
+        };
+        ruleset.add_path_rule(pin.fd.as_raw_fd(), access.bits(), "landlock")?;
     }
-    Ok(ruleset)
+    Ok(())
+}
+
+fn is_directory(fd: &OwnedFd) -> Result<bool> {
+    // SAFETY: `stat` is a plain C struct; an all-zero value is a valid
+    // initial state for `fstat` to overwrite.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: the descriptor is live and `stat` remains valid for the call.
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut stat) } != 0 {
+        return Err(Error::confinement(
+            "landlock",
+            std::io::Error::last_os_error(),
+        ));
+    }
+    Ok((stat.st_mode & libc::S_IFMT) == libc::S_IFDIR)
 }
 
 fn access_for_right(right: FsRight, abi: ABI) -> BitFlags<AccessFs> {

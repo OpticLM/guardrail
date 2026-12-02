@@ -1,4 +1,4 @@
-//! Opted-in sandboxes (`linux_audit_denials`) install their Landlock domains
+//! Opted-in sandboxes (`linux_audit_denials`) install their Landlock domain
 //! and seccomp filters with the kernel's logging flags. Logging must not
 //! change enforcement, and the flags must be accepted by this kernel.
 
@@ -28,8 +28,8 @@ fn status(config: &SandboxConfig, args: &[&str]) -> ExitStatus {
 }
 
 #[test]
-fn logged_landlock_layers_still_spawn() {
-    // OutboundOnly adds the network layer, so all three Landlock domains are
+fn logged_landlock_domain_still_spawn() {
+    // OutboundOnly adds network rights to the same Landlock domain, which is
     // created with the logging flag on this kernel's ABI.
     let mut config = audited();
     config.network = NetworkPolicy::OutboundOnly;
