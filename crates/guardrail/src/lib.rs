@@ -17,7 +17,8 @@
 //! | `limits` | `setrlimit` | `setrlimit` | Job Object |
 //! | `env` | cleared, then set | cleared, then set | cleared, then set |
 //! | `linux_unix_sockets` | Landlock ABI v9+ pathname-socket grants | ignored | ignored |
-//! | `linux_user_namespaces` | seccomp (namespace creation/joining + mount machinery) | ignored — no equivalent unprivileged facility | ignored — no equivalent unprivileged facility |
+//! | `linux_user_namespaces` | Landlock namespace permission (ABI 12+), seccomp fallback (<12) + mount traps | ignored — no equivalent unprivileged facility | ignored — no equivalent unprivileged facility |
+//! | `linux_audit_denials` | opt-in Landlock/seccomp kernel logging | ignored | ignored |
 //! | `darwin_sandbox_profiles` | ignored | trusted `.sb` policy imports that can grant access absent from `fs`/`network` | ignored |
 //! | `windows_cache_namespace` | ignored | ignored | AppContainer/ACL cache key |
 //!
