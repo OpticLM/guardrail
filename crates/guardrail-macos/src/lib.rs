@@ -44,6 +44,22 @@
 //! A persistent shell is one spawn, so every command run inside it shares one
 //! id. Attribute commands within that shell by time, not by denial id.
 //!
+//! # In-band denial contract
+//!
+//! [`guardrail_core::Backend::explain`] reports the filesystem rule that would decide a path;
+//! the generated Seatbelt profile reports the actual denial to the child.
+//! Generated filesystem, network, IPC, sysctl, and process-operation denies
+//! surface through the native API as `EPERM` (`Operation not permitted`), so
+//! Unix callers can inspect `std::io::Error::raw_os_error()` for
+//! `Some(libc::EPERM)`. This is separate from the tagged unified-log record
+//! described above.
+//!
+//! Denials made only by an imported profile, and Seatbelt's independent refusal
+//! to execute a setuid binary, are outside the generated-rule contract and do
+//! not carry Guardrail's tag. A denied network operation is not a
+//! destination-name check and does not name the host; naming denied hosts
+//! requires a proxy owned by the embedder.
+//!
 //! # Tips: common macOS runtime grants
 //!
 //! Guardrail generates only the rules you explicitly declare — no implicit

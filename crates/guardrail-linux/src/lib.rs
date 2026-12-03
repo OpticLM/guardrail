@@ -216,6 +216,32 @@
 //! without logging it; that can suppress the corresponding self-log, but
 //! only for an access the process's own layer also denies.
 //!
+//! # In-band denial contract
+//!
+//! [`guardrail_core::Backend::explain`] reports which filesystem rule decides a path; the
+//! child still receives the native result of the mechanism that denied the
+//! operation. For an errno returned by a child API, inspect
+//! `std::io::Error::raw_os_error()`:
+//!
+//! | Denial mechanism | Child observes |
+//! | --- | --- |
+//! | Seccomp's probed kernel interfaces (`bpf`, `perf_event_open`, and `userfaultfd`), plus inspectable namespace calls when user namespaces are denied | `EPERM` |
+//! | Seccomp's denied socket family | `EAFNOSUPPORT` |
+//! | Seccomp's `io_uring` filter when network is not `Full`, and `clone3` below Landlock ABI 12 when user namespaces are denied | `ENOSYS` |
+//! | Seccomp's trapped kernel surface, including denied mount machinery | `SIGSYS` (the process terminates; there is no errno) |
+//! | Landlock filesystem, network, or IPC denial | `EACCES` |
+//! | A mount mask denying write or execute | `EROFS` |
+//! | A mount mask denying read on a non-root host | `EACCES` |
+//! | A lookup below a read-denied directory with a re-allowed descendant | `ENOENT` |
+//! | A read-denied path below an allowed parent on a root host | an empty file or directory, with no error |
+//!
+//! These results are the operation's in-band channel, not a `guardrail` error
+//! returned by the parent. The root-host read case is intentionally an empty
+//! result: the content stays hidden, but the mask does not produce an errno.
+//! A denied network operation is not a destination-name check, so its error
+//! does not name the host. Naming denied hosts requires a proxy owned by the
+//! embedder.
+//!
 //! # Kernel attack surface and threat model
 //!
 //! Kernel interfaces no shell tool legitimately calls are denied regardless

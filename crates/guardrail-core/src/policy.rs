@@ -41,6 +41,11 @@ pub enum FsRight {
 }
 
 /// The result of evaluating one filesystem right at one path.
+///
+/// This is a policy decision, not a prediction of the operating system's
+/// error. An operation the policy allows can still fail for host reasons, and
+/// each platform reports a policy denial through its own native error channel.
+/// See the platform backend documentation for that in-band contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FsExplanation {
     /// Whether the right is allowed at the queried path.

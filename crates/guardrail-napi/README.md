@@ -74,6 +74,36 @@ the `fs` array, and is absent when the default deny decides the result. The
 query is canonicalized like the backend's policy paths; a missing path uses
 its longest existing ancestor and keeps the remaining suffix.
 
+## In-band denial contract
+
+`explain()` describes the filesystem policy decision. The child still sees the
+native result of the mechanism that denied the operation; it is not converted
+to one portable JavaScript error. For errors exposed by the child process, the
+platform contract is:
+
+| Platform | Denied operation | Child observes |
+| --- | --- | --- |
+| Linux | Seccomp probes (`bpf`, `perf_event_open`, and `userfaultfd`), plus inspectable namespace calls when `linuxUserNamespaces` is `'deny'` | `EPERM` |
+| Linux | Denied socket family | `EAFNOSUPPORT` |
+| Linux | `io_uring` when `network` is not `'full'`, and `clone3` below Landlock ABI 12 when `linuxUserNamespaces` is `'deny'` | `ENOSYS` |
+| Linux | Trapped kernel surface, including denied mount machinery | `SIGSYS` (the process terminates) |
+| Linux | Landlock filesystem, network, or IPC denial | `EACCES` |
+| Linux | Mount-mask write or execute denial | `EROFS` |
+| Linux | Mount-mask read denial on a non-root host | `EACCES` |
+| Linux | Lookup below a read-denied directory with a re-allowed descendant | `ENOENT` |
+| Linux | Read-denied path below an allowed parent on a root host | Empty file or directory, with no error |
+| macOS | Generated Seatbelt filesystem, network, IPC, sysctl, or process-operation denial | `EPERM` (`Operation not permitted`) |
+| Windows | Filesystem or named-object ACL/AppContainer denial | `ERROR_ACCESS_DENIED` (`5`) |
+| Windows | Winsock operation denied by the AppContainer network capability | `WSAEACCES` (`10013`) |
+
+The sandboxed program receives these values from its native APIs; the Node
+binding does not parse or normalize them. Pipe `stderr` when the program
+prints its native error, and use `wait()`'s signal field for `SIGSYS`.
+Setup failures, imported/custom platform policy, and resource limits are
+outside this table. A denied network operation is not a destination-name
+check and does not name the host; naming denied hosts requires a proxy owned
+by the embedder.
+
 ## Streaming stdio for LLM tool loops
 
 The stdio surface is built for the agent use case: a host that spawns a

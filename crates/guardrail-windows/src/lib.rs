@@ -80,6 +80,23 @@
 //!   namespace explicitly. A namespace active in another process only admits
 //!   an identical filesystem policy.
 //!
+//! # In-band denial contract
+//!
+//! [`guardrail_core::Backend::explain`] reports the filesystem rule that would decide a path;
+//! Windows then reports the access check's native result to the child. For a
+//! `std::io::Error`, inspect `raw_os_error()`:
+//!
+//! | Denial mechanism | Child observes |
+//! | --- | --- |
+//! | Filesystem ACL or AppContainer access check | `ERROR_ACCESS_DENIED` (`5`) |
+//! | Named IPC object access check | `ERROR_ACCESS_DENIED` (`5`) |
+//! | Winsock operation denied by the AppContainer network capability | `WSAEACCES` (`10013`) |
+//!
+//! These are child-side policy results, not parent-side errors while building
+//! the AppContainer or launching the process. A denied network operation is
+//! not a destination-name check and does not name the host; naming denied
+//! hosts requires a proxy owned by the embedder.
+//!
 //! # Host setup (`guardrail-host-setup`)
 //!
 //! Some objects a real workload touches sit outside anything a policy can

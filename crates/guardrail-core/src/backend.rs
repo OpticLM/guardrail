@@ -44,6 +44,9 @@ pub trait Backend {
     /// Explain which filesystem rule decides `right` at `path`.
     ///
     /// Backends canonicalize the query using their policy's path semantics
-    /// before evaluating it. The operation does not spawn a child.
+    /// before evaluating it. The operation does not spawn a child. The result
+    /// describes the configured policy only; it does not turn a later child
+    /// error into a portable error type. Use the platform backend's in-band
+    /// denial contract when interpreting that child error.
     fn explain(&self, path: &Path, right: FsRight) -> Result<FsExplanation>;
 }
