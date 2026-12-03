@@ -15,7 +15,9 @@ docs and the napi README.
     - `ENOSYS` for io_uring when network is not `Full`, and for `clone3`
       below ABI 12 when user namespaces are denied.
     - `SIGSYS` for the trapped kernel surface.
-  - Landlock: `EACCES`.
+  - Landlock namespace permission: `EPERM` when `linux_user_namespaces` is
+    `Deny` on ABI 12+.
+  - Landlock filesystem, network, or IPC access: `EACCES`.
   - Mount masks:
     - `EROFS` for write and execute denies.
     - `EACCES` for read denies on a non-root host.

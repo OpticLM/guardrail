@@ -83,10 +83,11 @@ platform contract is:
 
 | Platform | Denied operation | Child observes |
 | --- | --- | --- |
-| Linux | Seccomp probes (`bpf`, `perf_event_open`, and `userfaultfd`), plus inspectable namespace calls when `linuxUserNamespaces` is `'deny'` | `EPERM` |
+| Linux | Seccomp probes (`bpf`, `perf_event_open`, and `userfaultfd`) | `EPERM` |
 | Linux | Denied socket family | `EAFNOSUPPORT` |
 | Linux | `io_uring` when `network` is not `'full'`, and `clone3` below Landlock ABI 12 when `linuxUserNamespaces` is `'deny'` | `ENOSYS` |
 | Linux | Trapped kernel surface, including denied mount machinery | `SIGSYS` (the process terminates) |
+| Linux | Landlock namespace permission when `linuxUserNamespaces` is `'deny'` | `EPERM` |
 | Linux | Landlock filesystem, network, or IPC denial | `EACCES` |
 | Linux | Mount-mask write or execute denial | `EROFS` |
 | Linux | Mount-mask read denial on a non-root host | `EACCES` |

@@ -225,10 +225,11 @@
 //!
 //! | Denial mechanism | Child observes |
 //! | --- | --- |
-//! | Seccomp's probed kernel interfaces (`bpf`, `perf_event_open`, and `userfaultfd`), plus inspectable namespace calls when user namespaces are denied | `EPERM` |
+//! | Seccomp's probed kernel interfaces (`bpf`, `perf_event_open`, and `userfaultfd`) | `EPERM` |
 //! | Seccomp's denied socket family | `EAFNOSUPPORT` |
 //! | Seccomp's `io_uring` filter when network is not `Full`, and `clone3` below Landlock ABI 12 when user namespaces are denied | `ENOSYS` |
 //! | Seccomp's trapped kernel surface, including denied mount machinery | `SIGSYS` (the process terminates; there is no errno) |
+//! | Landlock's namespace permission when user namespaces are denied | `EPERM` |
 //! | Landlock filesystem, network, or IPC denial | `EACCES` |
 //! | A mount mask denying write or execute | `EROFS` |
 //! | A mount mask denying read on a non-root host | `EACCES` |
