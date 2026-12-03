@@ -236,6 +236,21 @@ mod tests {
     }
 
     #[test]
+    fn prepared_profile_keeps_spawn_token_in_denied_paths() {
+        let profile = crate::profile::SeatbeltProfile {
+            source: r#"(deny file-read* (subpath "/tmp/__guardrail_spawn_id__") (with message "guardrail:__guardrail_spawn_id__:fs[0]"))
+"#
+            .into(),
+        }
+        .with_spawn_id("0123456789abcdef");
+        let profile = prepare(profile).unwrap();
+        let source = profile.0.to_str().unwrap();
+
+        assert!(source.contains(r#"(subpath "/tmp/__guardrail_spawn_id__")"#));
+        assert!(source.contains("guardrail:0123456789abcdef:fs[0]"));
+    }
+
+    #[test]
     fn spawn_id_is_random_hex() {
         let id = new_spawn_id().unwrap();
 

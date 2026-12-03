@@ -26,21 +26,9 @@ pub(crate) struct SeatbeltProfile {
 impl SeatbeltProfile {
     /// Materialize the validated profile template for one spawn.
     pub(crate) fn with_spawn_id(&self, id: &str) -> Self {
-        // Restrict replacement to generated message fields: policy paths may
-        // contain the template token as ordinary data.
-        let placeholder = format!("guardrail:{SPAWN_ID_PLACEHOLDER}:");
-        let replacement = format!("guardrail:{id}:");
-        let source = self
-            .source
-            .split_inclusive('\n')
-            .map(|line| {
-                if line.contains("(with message \"guardrail:") {
-                    line.replace(&placeholder, &replacement)
-                } else {
-                    line.to_owned()
-                }
-            })
-            .collect();
+        let message_prefix = format!("(with message \"guardrail:{SPAWN_ID_PLACEHOLDER}:");
+        let message_replacement = format!("(with message \"guardrail:{id}:");
+        let source = self.source.replace(&message_prefix, &message_replacement);
         Self { source }
     }
 }
