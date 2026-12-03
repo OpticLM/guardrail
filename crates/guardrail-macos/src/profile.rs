@@ -187,7 +187,7 @@ fn path_variants(path: &Path) -> Vec<PathBuf> {
     paths
 }
 
-fn canonical_path(path: &Path) -> Option<PathBuf> {
+pub(crate) fn canonical_path(path: &Path) -> Option<PathBuf> {
     if let Ok(canonical) = std::fs::canonicalize(path) {
         return Some(canonical);
     }

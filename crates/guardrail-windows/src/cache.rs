@@ -14,7 +14,9 @@ use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use guardrail_core::{Error, FsAccess, NetworkPolicy, Result, SandboxConfig};
+use guardrail_core::{
+    Error, FsAccess, FsExplanation, FsRight, NetworkPolicy, Result, SandboxConfig, explain,
+};
 use windows_sys::Win32::Security::SECURITY_CAPABILITIES;
 
 use crate::acl::{AclGuard, Principals};
@@ -26,6 +28,7 @@ static CACHE: OnceLock<Mutex<HashMap<String, Weak<CachedAppContainer>>>> = OnceL
 
 pub(crate) struct CachedAppContainer {
     fs: Vec<FsAccess>,
+    canonical_fs: Vec<FsAccess>,
     _acl: AclGuard,
     _marker: ActiveMarker,
     profile: AppContainerProfile,
@@ -48,6 +51,10 @@ impl CachedAppContainer {
         network: NetworkPolicy,
     ) -> Result<AppContainerSecurityCapabilities> {
         self.profile.security_capabilities(network)
+    }
+
+    pub(crate) fn explain(&self, path: &Path, right: FsRight) -> FsExplanation {
+        explain(&self.canonical_fs, path, right)
     }
 }
 
@@ -79,7 +86,10 @@ fn create_entry(namespace: &str, config: &SandboxConfig) -> Result<CachedAppCont
     let dir = manifest::namespace_dir(config, &sanitized)
         .map_err(|err| Error::confinement("appcontainer-cache", err))?;
 
-    let entries = crate::acl::canonical_rules(&config.fs)?;
+    let canonical_fs =
+        crate::acl::canonical_policy(&config.fs).map_err(|err| Error::confinement("acl", err))?;
+    let entries = crate::acl::canonical_rules_from_policy(&canonical_fs)
+        .map_err(|err| Error::confinement("acl", err))?;
     let previous = manifest::load(&dir).map_err(|err| Error::confinement("acl-manifest", err))?;
     // Another live process may keep using the namespace only when the policy
     // is unchanged; a conflicting policy while active is an error.
@@ -104,6 +114,7 @@ fn create_entry(namespace: &str, config: &SandboxConfig) -> Result<CachedAppCont
 
     Ok(CachedAppContainer {
         fs: config.fs.clone(),
+        canonical_fs,
         _acl: acl,
         _marker: marker,
         profile,

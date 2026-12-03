@@ -24,8 +24,8 @@ use napi::{Env, JsDeferred, Task};
 use napi_derive::napi;
 
 use guardrail::{
-    Backend, FsAccess, NetworkPolicy, PlatformBackend, SandboxCommand, SandboxConfig,
-    SharedSandboxChild, StdioMode, UserNamespacePolicy,
+    Backend, FsAccess, FsExplanation, FsRight, NetworkPolicy, PlatformBackend, SandboxCommand,
+    SandboxConfig, SharedSandboxChild, StdioMode, UserNamespacePolicy,
 };
 
 /// Network confinement level for the child: `"deny"` | `"outbound-only"` |
@@ -99,6 +99,43 @@ pub enum JsFsAccessKind {
     ExecuteAllow,
     #[napi(value = "execute-deny")]
     ExecuteDeny,
+}
+
+#[napi(string_enum, js_name = "FsRight")]
+pub enum JsFsRight {
+    #[napi(value = "read")]
+    Read,
+    #[napi(value = "write")]
+    Write,
+    #[napi(value = "execute")]
+    Execute,
+}
+
+impl From<JsFsRight> for FsRight {
+    fn from(right: JsFsRight) -> Self {
+        match right {
+            JsFsRight::Read => FsRight::Read,
+            JsFsRight::Write => FsRight::Write,
+            JsFsRight::Execute => FsRight::Execute,
+        }
+    }
+}
+
+#[napi(object, js_name = "FsExplanation")]
+pub struct JsFsExplanation {
+    pub allowed: bool,
+    pub rule_index: Option<u32>,
+}
+
+impl From<FsExplanation> for JsFsExplanation {
+    fn from(explanation: FsExplanation) -> Self {
+        Self {
+            allowed: explanation.allowed,
+            rule_index: explanation
+                .rule_index
+                .and_then(|index| index.try_into().ok()),
+        }
+    }
 }
 
 #[napi(object, js_name = "FsAccess")]
@@ -437,6 +474,15 @@ impl Sandbox {
             args,
             options.unwrap_or_default(),
         )
+    }
+
+    /// Explain which filesystem rule decides `right` at `path`.
+    #[napi]
+    pub fn explain(&self, path: String, right: JsFsRight) -> Result<JsFsExplanation> {
+        self.backend
+            .explain(std::path::Path::new(&path), right.into())
+            .map(Into::into)
+            .map_err(to_napi_err)
     }
 }
 

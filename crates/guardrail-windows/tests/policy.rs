@@ -12,7 +12,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use guardrail_core::{
-    Backend, FsAccess, NetworkPolicy, ResourceLimits, SandboxCommand, SandboxConfig,
+    Backend, FsAccess, FsRight, NetworkPolicy, ResourceLimits, SandboxCommand, SandboxConfig,
     UserNamespacePolicy,
 };
 use guardrail_windows::WindowsBackend;
@@ -470,6 +470,122 @@ fn alternating_rules_resolve_by_last_match() {
         probe_file_allowed(&config, "read-file", &key),
         "the final allow wins for key.example"
     );
+}
+
+#[test]
+fn explanation_matches_probe_outcomes() {
+    let temp = TempPath::new();
+    fs::create_dir_all(temp.path()).expect("create temp dir");
+    let public = temp.path().join("public.txt");
+    let secret = temp.path().join("secret.txt");
+    fs::write(&public, "public").expect("write public");
+    fs::write(&secret, "secret").expect("write secret");
+
+    let mut config = builder_with_system_root();
+    config.fs.push(FsAccess::ReadAllow(probe_dir()));
+    let root_index = config.fs.len();
+    config.fs.push(FsAccess::ReadAllow(temp.path().into()));
+    let secret_index = config.fs.len();
+    config.fs.push(FsAccess::ReadDeny(secret.clone()));
+    let public_index = config.fs.len();
+    config.fs.push(FsAccess::ReadAllow(public.clone()));
+
+    let backend = WindowsBackend::new(config).expect("backend");
+    for (path, expected, rule_index) in [
+        (&public, true, Some(public_index)),
+        (&secret, false, Some(secret_index)),
+    ] {
+        let explanation = backend.explain(path, FsRight::Read).expect("explanation");
+        assert_eq!(explanation.allowed, expected, "path {path:?}");
+        assert_eq!(explanation.rule_index, rule_index, "path {path:?}");
+
+        let mut command = probe();
+        command.args = vec!["read-file".into(), path.clone().into()];
+        let mut child = backend.spawn(command).expect("spawn");
+        assert_eq!(
+            child.wait().expect("wait").success(),
+            expected,
+            "path {path:?}"
+        );
+    }
+
+    let future = temp.path().join("future.txt");
+    let explanation = backend
+        .explain(&future, FsRight::Read)
+        .expect("explanation for nonexistent path");
+    assert_eq!(explanation.rule_index, Some(root_index));
+    assert!(explanation.allowed);
+
+    let outside = TempPath::new();
+    fs::create_dir_all(outside.path()).expect("create outside dir");
+    let outside_file = outside.path().join("outside.txt");
+    fs::write(&outside_file, "outside").expect("write outside");
+    let explanation = backend
+        .explain(&outside_file, FsRight::Read)
+        .expect("default-deny explanation");
+    assert_eq!(
+        explanation,
+        guardrail_core::FsExplanation {
+            allowed: false,
+            rule_index: None,
+        }
+    );
+    let mut command = probe();
+    command.args = vec!["read-file".into(), outside_file.clone().into()];
+    let mut child = backend.spawn(command).expect("spawn");
+    assert!(!child.wait().expect("wait").success());
+
+    let mut execute_config = builder_with_system_root();
+    execute_config.fs.push(FsAccess::ReadAllow(probe_dir()));
+    let execute_index = execute_config.fs.len();
+    execute_config.fs.push(FsAccess::ExecuteAllow(probe_dir()));
+    let execute_backend = WindowsBackend::new(execute_config).expect("execute backend");
+    let execute_explanation = execute_backend
+        .explain(
+            &PathBuf::from(env!("CARGO_BIN_EXE_guardrail-windows-probe")),
+            FsRight::Execute,
+        )
+        .expect("execute explanation");
+    assert_eq!(execute_explanation.rule_index, Some(execute_index));
+    assert!(execute_explanation.allowed);
+    let mut child = execute_backend
+        .spawn({
+            let mut command = probe();
+            command.args = vec!["echo-env".into(), "PATH".into()];
+            command
+        })
+        .expect("spawn");
+    assert!(child.wait().expect("wait").success());
+
+    let mut write_config = builder_with_system_root();
+    write_config.fs.push(FsAccess::ReadAllow(probe_dir()));
+    let write_root_index = write_config.fs.len();
+    write_config.fs.extend([
+        FsAccess::ReadAllow(temp.path().into()),
+        FsAccess::WriteAllow(temp.path().into()),
+    ]);
+    let write_deny_index = write_config.fs.len();
+    write_config.fs.push(FsAccess::WriteDeny(secret.clone()));
+    let write_backend = WindowsBackend::new(write_config).expect("write backend");
+    for (path, expected, rule_index) in [
+        (&public, true, Some(write_root_index + 1)),
+        (&secret, false, Some(write_deny_index)),
+    ] {
+        let explanation = write_backend
+            .explain(path, FsRight::Write)
+            .expect("write explanation");
+        assert_eq!(explanation.allowed, expected, "path {path:?}");
+        assert_eq!(explanation.rule_index, rule_index, "path {path:?}");
+
+        let mut command = probe();
+        command.args = vec!["write-file".into(), path.clone().into()];
+        let mut child = write_backend.spawn(command).expect("spawn");
+        assert_eq!(
+            child.wait().expect("wait").success(),
+            expected,
+            "path {path:?}"
+        );
+    }
 }
 
 #[test]

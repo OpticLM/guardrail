@@ -23,7 +23,8 @@ use std::ptr;
 use std::slice;
 use std::sync::{Mutex, OnceLock};
 
-use guardrail_core::{Error, FsAccess, Result, WindowsAclVerification};
+pub(crate) use guardrail_core::FsRight;
+use guardrail_core::{Error, FsAccess, Result, WindowsAclVerification, explain as core_explain};
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HLOCAL, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
     ACCESS_MODE, DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW,
@@ -143,11 +144,23 @@ fn ops(entries: &[Rule]) -> BTreeSet<Op> {
     set
 }
 
-/// Canonicalize a rule list into its ordered final-effect entries. Public to
-/// the crate so the cache can compare a new policy against the manifest before
-/// acquiring the namespace.
-pub(crate) fn canonical_rules(fs: &[FsAccess]) -> Result<Vec<Rule>> {
-    compile_entries(fs).map_err(|err| Error::confinement("acl", err))
+/// Canonicalize every declared rule while preserving declaration order and
+/// rule indices for policy explanation.
+pub(crate) fn canonical_policy(fs: &[FsAccess]) -> io::Result<Vec<FsAccess>> {
+    fs.iter()
+        .map(|rule| {
+            let (path, _, effect) = split_rule(rule);
+            if effect == RuleEffect::Deny {
+                validate_no_reparse_components(path)?;
+            }
+            let path = std::fs::canonicalize(path)?;
+            Ok(with_rule_path(rule, path))
+        })
+        .collect()
+}
+
+pub(crate) fn canonical_rules_from_policy(fs: &[FsAccess]) -> io::Result<Vec<Rule>> {
+    compile_entries_from_policy(fs)
 }
 
 /// Marker owned by the cache proving the namespace's ACEs are applied. ACEs
@@ -593,13 +606,6 @@ impl Drop for LocalAcl {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FsRight {
-    Read,
-    Write,
-    Execute,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RuleEffect {
     Allow,
     Deny,
@@ -613,15 +619,26 @@ pub(crate) struct Rule {
     pub(crate) effect: RuleEffect,
 }
 
+#[cfg(test)]
 fn compile_entries(fs: &[FsAccess]) -> io::Result<Vec<Rule>> {
-    let rules = normalize_rules(fs)?;
+    let rules = canonical_policy(fs)?;
+    compile_entries_from_policy(&rules)
+}
+
+fn compile_entries_from_policy(rules: &[FsAccess]) -> io::Result<Vec<Rule>> {
     let mut entries = Vec::new();
 
-    for rule in &rules {
-        if final_effect(&rules, rule.right, &rule.path) == rule.effect
-            && !entries.iter().any(|entry: &Rule| entry == rule)
+    for rule in rules {
+        let (path, right, effect) = split_rule(rule);
+        let entry = Rule {
+            path: path.to_path_buf(),
+            right,
+            effect,
+        };
+        if core_explain(rules, path, right).allowed == (effect == RuleEffect::Allow)
+            && !entries.contains(&entry)
         {
-            entries.push(rule.clone());
+            entries.push(entry);
         }
     }
 
@@ -640,20 +657,15 @@ fn shadowed_by_deny(entries: &[Rule], allow: &Rule) -> bool {
     })
 }
 
-fn normalize_rules(fs: &[FsAccess]) -> io::Result<Vec<Rule>> {
-    fs.iter()
-        .map(|rule| {
-            let (path, right, effect) = split_rule(rule);
-            if effect == RuleEffect::Deny {
-                validate_no_reparse_components(path)?;
-            }
-            Ok(Rule {
-                path: std::fs::canonicalize(path)?,
-                right,
-                effect,
-            })
-        })
-        .collect()
+fn with_rule_path(rule: &FsAccess, path: PathBuf) -> FsAccess {
+    match rule {
+        FsAccess::ReadAllow(_) => FsAccess::ReadAllow(path),
+        FsAccess::ReadDeny(_) => FsAccess::ReadDeny(path),
+        FsAccess::WriteAllow(_) => FsAccess::WriteAllow(path),
+        FsAccess::WriteDeny(_) => FsAccess::WriteDeny(path),
+        FsAccess::ExecuteAllow(_) => FsAccess::ExecuteAllow(path),
+        FsAccess::ExecuteDeny(_) => FsAccess::ExecuteDeny(path),
+    }
 }
 
 fn validate_no_reparse_components(path: &Path) -> io::Result<()> {
@@ -675,16 +687,6 @@ fn validate_no_reparse_components(path: &Path) -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-fn final_effect(rules: &[Rule], right: FsRight, path: &Path) -> RuleEffect {
-    let mut effect = RuleEffect::Deny;
-    for rule in rules {
-        if rule.right == right && path.starts_with(&rule.path) {
-            effect = rule.effect;
-        }
-    }
-    effect
 }
 
 fn split_rule(rule: &FsAccess) -> (&Path, FsRight, RuleEffect) {

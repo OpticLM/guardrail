@@ -1,14 +1,18 @@
 use std::mem::MaybeUninit;
 use std::os::unix::process::CommandExt;
 
-use guardrail_core::{Backend, Error, Result, SandboxChild, SandboxCommand, SandboxConfig};
+use guardrail_core::{
+    Backend, Error, FsAccess, FsExplanation, FsRight, Result, SandboxChild, SandboxCommand,
+    SandboxConfig, canonicalize_for_explain, explain,
+};
 
-use crate::{profile::SeatbeltProfile, rlimit, seatbelt};
+use crate::{profile, profile::SeatbeltProfile, rlimit, seatbelt};
 
 /// The macOS sandbox backend.
 pub struct MacosBackend {
     config: SandboxConfig,
     seatbelt_profile: SeatbeltProfile,
+    canonical_fs: Vec<FsAccess>,
 }
 
 impl MacosBackend {
@@ -16,9 +20,33 @@ impl MacosBackend {
     pub fn new(config: SandboxConfig) -> Result<Self> {
         Self::probe_support()?;
         let seatbelt_profile = seatbelt::resolve(&config)?;
+        let canonical_fs = config
+            .fs
+            .iter()
+            .map(|rule| {
+                let path = match rule {
+                    FsAccess::ReadAllow(path)
+                    | FsAccess::ReadDeny(path)
+                    | FsAccess::WriteAllow(path)
+                    | FsAccess::WriteDeny(path)
+                    | FsAccess::ExecuteAllow(path)
+                    | FsAccess::ExecuteDeny(path) => path,
+                };
+                let path = profile::canonical_path(path).unwrap_or_else(|| path.clone());
+                match rule {
+                    FsAccess::ReadAllow(_) => FsAccess::ReadAllow(path),
+                    FsAccess::ReadDeny(_) => FsAccess::ReadDeny(path),
+                    FsAccess::WriteAllow(_) => FsAccess::WriteAllow(path),
+                    FsAccess::WriteDeny(_) => FsAccess::WriteDeny(path),
+                    FsAccess::ExecuteAllow(_) => FsAccess::ExecuteAllow(path),
+                    FsAccess::ExecuteDeny(_) => FsAccess::ExecuteDeny(path),
+                }
+            })
+            .collect();
         Ok(Self {
             config,
             seatbelt_profile,
+            canonical_fs,
         })
     }
 }
@@ -69,6 +97,12 @@ impl Backend for MacosBackend {
 
         let child = command.spawn().map_err(Error::Spawn)?;
         Ok(SandboxChild::from_child_with_denial_id(child, denial_id))
+    }
+
+    fn explain(&self, path: &std::path::Path, right: FsRight) -> Result<FsExplanation> {
+        let path = canonicalize_for_explain(path)
+            .map_err(|err| Error::confinement("policy-explain", err))?;
+        Ok(explain(&self.canonical_fs, &path, right))
     }
 }
 

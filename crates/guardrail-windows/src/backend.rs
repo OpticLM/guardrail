@@ -2,7 +2,10 @@
 
 use std::sync::Arc;
 
-use guardrail_core::{Backend, Result, SandboxChild, SandboxCommand, SandboxConfig};
+use guardrail_core::{
+    Backend, Error, FsExplanation, FsRight, Result, SandboxChild, SandboxCommand, SandboxConfig,
+    canonicalize_for_explain,
+};
 
 use crate::{cache, job, process};
 
@@ -40,5 +43,11 @@ impl Backend for WindowsBackend {
             Arc::clone(&self.appcontainer),
             self.config.network,
         )
+    }
+
+    fn explain(&self, path: &std::path::Path, right: FsRight) -> Result<FsExplanation> {
+        let path = canonicalize_for_explain(path)
+            .map_err(|err| Error::confinement("policy-explain", err))?;
+        Ok(self.appcontainer.explain(&path, right))
     }
 }

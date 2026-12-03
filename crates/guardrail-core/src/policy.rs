@@ -5,7 +5,7 @@
 //! matching rule wins. Write access does not imply read access, and execute
 //! access does not imply read access.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// A single filesystem rule. Everything beneath `path` is covered.
 ///
@@ -27,6 +27,85 @@ pub enum FsAccess {
     ExecuteAllow(PathBuf),
     /// Deny execute access to `path` and everything beneath it.
     ExecuteDeny(PathBuf),
+}
+
+/// One independent filesystem permission evaluated by [`explain`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FsRight {
+    /// Read file contents and list directories.
+    Read,
+    /// Create, modify, remove, and rename filesystem entries.
+    Write,
+    /// Execute a file or map it as executable code.
+    Execute,
+}
+
+/// The result of evaluating one filesystem right at one path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FsExplanation {
+    /// Whether the right is allowed at the queried path.
+    pub allowed: bool,
+    /// The zero-based index of the last matching rule, or `None` when the
+    /// default deny decided the result.
+    pub rule_index: Option<usize>,
+}
+
+/// Evaluate ordered filesystem rules without touching the filesystem.
+///
+/// Each right starts denied. A matching rule for `right` replaces the current
+/// result, so the last matching rule wins. `path` and every rule path must be
+/// in the same namespace (for example, both canonicalized) when callers use
+/// this as a model for a backend.
+pub fn explain(rules: &[FsAccess], path: &Path, right: FsRight) -> FsExplanation {
+    let mut explanation = FsExplanation {
+        allowed: false,
+        rule_index: None,
+    };
+
+    for (index, rule) in rules.iter().enumerate() {
+        let (rule_right, allowed, rule_path) = match rule {
+            FsAccess::ReadAllow(path) => (FsRight::Read, true, path),
+            FsAccess::ReadDeny(path) => (FsRight::Read, false, path),
+            FsAccess::WriteAllow(path) => (FsRight::Write, true, path),
+            FsAccess::WriteDeny(path) => (FsRight::Write, false, path),
+            FsAccess::ExecuteAllow(path) => (FsRight::Execute, true, path),
+            FsAccess::ExecuteDeny(path) => (FsRight::Execute, false, path),
+        };
+
+        if rule_right == right && path.starts_with(rule_path) {
+            explanation = FsExplanation {
+                allowed,
+                rule_index: Some(index),
+            };
+        }
+    }
+
+    explanation
+}
+
+/// Canonicalize a query for a backend whose policy paths were canonicalized at
+/// construction time. If the query does not exist, canonicalize its longest
+/// existing ancestor and append the missing suffix.
+pub fn canonicalize_for_explain(path: &Path) -> std::io::Result<PathBuf> {
+    let mut candidate = path.to_path_buf();
+    let mut suffix = PathBuf::new();
+
+    loop {
+        let error = match std::fs::canonicalize(&candidate) {
+            Ok(canonical) => return Ok(canonical.join(suffix)),
+            Err(error) => error,
+        };
+
+        let Some(name) = candidate.file_name() else {
+            return Err(error);
+        };
+        suffix = PathBuf::from(name).join(suffix);
+        candidate = match candidate.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            Some(_) => PathBuf::from("."),
+            None => return Err(error),
+        };
+    }
 }
 
 /// Network confinement level.
@@ -87,4 +166,58 @@ pub enum UserNamespacePolicy {
     /// child owns. Set this only when the child runs its own sandbox
     /// (Chromium/Electron, bubblewrap, rootless containers).
     Allow,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explain_uses_last_matching_rule_and_preserves_its_index() {
+        let rules = [
+            FsAccess::ReadAllow("/work".into()),
+            FsAccess::ReadDeny("/work/private".into()),
+            FsAccess::ReadAllow("/work/private/public".into()),
+        ];
+
+        assert_eq!(
+            explain(
+                &rules,
+                Path::new("/work/private/public/file"),
+                FsRight::Read
+            ),
+            FsExplanation {
+                allowed: true,
+                rule_index: Some(2),
+            }
+        );
+        assert_eq!(
+            explain(&rules, Path::new("/work/private/other"), FsRight::Read),
+            FsExplanation {
+                allowed: false,
+                rule_index: Some(1),
+            }
+        );
+    }
+
+    #[test]
+    fn explain_keeps_rights_independent_and_denies_by_default() {
+        let rules = [FsAccess::WriteAllow("/work".into())];
+
+        assert_eq!(
+            explain(&rules, Path::new("/work/file"), FsRight::Write),
+            FsExplanation {
+                allowed: true,
+                rule_index: Some(0),
+            }
+        );
+        assert_eq!(
+            explain(&rules, Path::new("/work/file"), FsRight::Read),
+            FsExplanation {
+                allowed: false,
+                rule_index: None,
+            }
+        );
+        assert!(!explain(&rules, Path::new("/worker/file"), FsRight::Write).allowed);
+    }
 }

@@ -14,6 +14,8 @@ export declare class Sandbox {
    * the child.
    */
   spawn(command: string, args?: Array<string> | undefined | null, options?: SandboxSpawnOptions | undefined | null): SandboxChild
+  /** Explain which filesystem rule decides `right` at `path`. */
+  explain(path: string, right: FsRight): FsExplanation
 }
 
 /**
@@ -105,6 +107,15 @@ export type FsAccessKind =  'read-allow'|
 'write-deny'|
 'execute-allow'|
 'execute-deny';
+
+export interface FsExplanation {
+  allowed: boolean
+  ruleIndex?: number
+}
+
+export type FsRight =  'read'|
+'write'|
+'execute';
 
 /**
  * Network confinement level for the child: `"deny"` | `"outbound-only"` |

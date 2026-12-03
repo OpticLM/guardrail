@@ -3,6 +3,8 @@
 use crate::command::SandboxCommand;
 use crate::error::Result;
 use crate::process::SandboxChild;
+use crate::{FsExplanation, FsRight};
+use std::path::Path;
 
 /// A platform-specific sandbox backend.
 ///
@@ -38,4 +40,10 @@ pub trait Backend {
 
     /// Spawn `command` confined according to this backend's stored config.
     fn spawn(&self, command: SandboxCommand) -> Result<SandboxChild>;
+
+    /// Explain which filesystem rule decides `right` at `path`.
+    ///
+    /// Backends canonicalize the query using their policy's path semantics
+    /// before evaluating it. The operation does not spawn a child.
+    fn explain(&self, path: &Path, right: FsRight) -> Result<FsExplanation>;
 }

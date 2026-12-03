@@ -5,7 +5,9 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use crate::policy::{FsAccess, NetworkPolicy, UserNamespacePolicy};
+use crate::policy::{
+    FsAccess, FsExplanation, FsRight, NetworkPolicy, UserNamespacePolicy, explain,
+};
 
 /// Resource limits applied to the sandboxed child.
 ///
@@ -150,6 +152,15 @@ pub struct SandboxConfig {
     /// Windows-only startup verification level for a namespace whose policy is
     /// unchanged since the last run. Non-Windows backends ignore this field.
     pub windows_acl_verification: WindowsAclVerification,
+}
+
+impl SandboxConfig {
+    /// Evaluate the portable filesystem policy without touching the
+    /// filesystem. Backend-level explanations additionally canonicalize the
+    /// query to match the paths used by enforcement.
+    pub fn explain(&self, path: &std::path::Path, right: FsRight) -> FsExplanation {
+        explain(&self.fs, path, right)
+    }
 }
 
 /// How thoroughly the Windows backend re-checks on-disk ACL state when a

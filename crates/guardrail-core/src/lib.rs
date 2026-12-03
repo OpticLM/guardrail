@@ -18,7 +18,10 @@ pub use backend::Backend;
 pub use command::{SandboxCommand, StdioMode};
 pub use config::{ResourceLimits, SandboxConfig, WindowsAclVerification};
 pub use error::{Error, Result};
-pub use policy::{FsAccess, NetworkPolicy, UserNamespacePolicy};
+pub use policy::{
+    FsAccess, FsExplanation, FsRight, NetworkPolicy, UserNamespacePolicy, canonicalize_for_explain,
+    explain,
+};
 #[cfg(windows)]
 pub use process::WindowsChildStdio;
 pub use process::{SandboxChild, SharedSandboxChild};

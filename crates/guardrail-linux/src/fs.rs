@@ -32,7 +32,9 @@ use std::path::{Path, PathBuf};
 
 use landlock::{ABI, Access, AccessFs, BitFlags, make_bitflags};
 
-use guardrail_core::{Error, FsAccess, NetworkPolicy, Result, UserNamespacePolicy};
+use guardrail_core::{
+    Error, FsAccess, FsRight, NetworkPolicy, Result, UserNamespacePolicy, explain as core_explain,
+};
 
 use crate::{ipc, net, ns};
 
@@ -120,6 +122,7 @@ impl Pin {
 
 #[derive(Debug)]
 pub(crate) struct CompiledRules {
+    pub(crate) normalized: Vec<FsAccess>,
     /// Every distinct rule path, sorted, so a path's pin index is stable.
     pins: Vec<Pin>,
     read_paths: BTreeSet<PathBuf>,
@@ -160,6 +163,7 @@ pub(crate) fn compile(rules: &[FsAccess]) -> Result<CompiledRules> {
         &execute_paths,
     )?;
     Ok(CompiledRules {
+        normalized,
         pins,
         read_paths,
         write_paths,
@@ -170,8 +174,8 @@ pub(crate) fn compile(rules: &[FsAccess]) -> Result<CompiledRules> {
 
 /// Open one `O_PATH` descriptor per distinct rule path. Sorted, so a path's
 /// index into the result is stable for the mask plan that references it.
-fn pin_rule_paths(rules: &[NormalizedRule]) -> Result<Vec<Pin>> {
-    let paths: BTreeSet<&Path> = rules.iter().map(|rule| rule.path.as_path()).collect();
+fn pin_rule_paths(rules: &[FsAccess]) -> Result<Vec<Pin>> {
+    let paths: BTreeSet<&Path> = rules.iter().map(rule_path).collect();
     paths
         .into_iter()
         .map(|path| {
@@ -472,13 +476,6 @@ pub(crate) fn prepare(
     Ok(ruleset)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FsRight {
-    Read,
-    Write,
-    Execute,
-}
-
 const RIGHTS: [FsRight; 3] = [FsRight::Read, FsRight::Write, FsRight::Execute];
 
 // Rights as a bitset, so a path's combined situation across the three
@@ -502,55 +499,67 @@ enum RuleEffect {
     Deny,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct NormalizedRule {
-    right: FsRight,
-    effect: RuleEffect,
-    path: PathBuf,
-}
-
-fn normalize_rules(rules: &[FsAccess]) -> Result<Vec<NormalizedRule>> {
+fn normalize_rules(rules: &[FsAccess]) -> Result<Vec<FsAccess>> {
     rules
         .iter()
         .map(|rule| {
-            let (right, effect, path) = match rule {
-                FsAccess::ReadAllow(path) => (FsRight::Read, RuleEffect::Allow, path),
-                FsAccess::ReadDeny(path) => (FsRight::Read, RuleEffect::Deny, path),
-                FsAccess::WriteAllow(path) => (FsRight::Write, RuleEffect::Allow, path),
-                FsAccess::WriteDeny(path) => (FsRight::Write, RuleEffect::Deny, path),
-                FsAccess::ExecuteAllow(path) => (FsRight::Execute, RuleEffect::Allow, path),
-                FsAccess::ExecuteDeny(path) => (FsRight::Execute, RuleEffect::Deny, path),
-            };
-            let path =
-                std::fs::canonicalize(path).map_err(|err| Error::confinement("landlock", err))?;
-            Ok(NormalizedRule {
-                right,
-                effect,
-                path,
-            })
+            let path = std::fs::canonicalize(rule_path(rule))
+                .map_err(|err| Error::confinement("landlock", err))?;
+            Ok(with_rule_path(rule, path))
         })
         .collect()
 }
 
-fn final_effect(rules: &[NormalizedRule], right: FsRight, path: &Path) -> RuleEffect {
-    let mut effect = RuleEffect::Deny;
-    for rule in rules {
-        if rule.right == right && path.starts_with(&rule.path) {
-            effect = rule.effect;
+fn with_rule_path(rule: &FsAccess, path: PathBuf) -> FsAccess {
+    match rule {
+        FsAccess::ReadAllow(_) => FsAccess::ReadAllow(path),
+        FsAccess::ReadDeny(_) => FsAccess::ReadDeny(path),
+        FsAccess::WriteAllow(_) => FsAccess::WriteAllow(path),
+        FsAccess::WriteDeny(_) => FsAccess::WriteDeny(path),
+        FsAccess::ExecuteAllow(_) => FsAccess::ExecuteAllow(path),
+        FsAccess::ExecuteDeny(_) => FsAccess::ExecuteDeny(path),
+    }
+}
+
+fn rule_path(rule: &FsAccess) -> &Path {
+    match rule {
+        FsAccess::ReadAllow(path)
+        | FsAccess::ReadDeny(path)
+        | FsAccess::WriteAllow(path)
+        | FsAccess::WriteDeny(path)
+        | FsAccess::ExecuteAllow(path)
+        | FsAccess::ExecuteDeny(path) => path,
+    }
+}
+
+fn rule_right(rule: &FsAccess) -> FsRight {
+    match rule {
+        FsAccess::ReadAllow(_) | FsAccess::ReadDeny(_) => FsRight::Read,
+        FsAccess::WriteAllow(_) | FsAccess::WriteDeny(_) => FsRight::Write,
+        FsAccess::ExecuteAllow(_) | FsAccess::ExecuteDeny(_) => FsRight::Execute,
+    }
+}
+
+fn rule_effect(rule: &FsAccess) -> RuleEffect {
+    match rule {
+        FsAccess::ReadAllow(_) | FsAccess::WriteAllow(_) | FsAccess::ExecuteAllow(_) => {
+            RuleEffect::Allow
+        }
+        FsAccess::ReadDeny(_) | FsAccess::WriteDeny(_) | FsAccess::ExecuteDeny(_) => {
+            RuleEffect::Deny
         }
     }
-    effect
 }
 
 /// The Landlock grants for `right`: every allow-rule path whose final ordered
 /// effect is still Allow. Grants are wholesale — deny boundaries beneath them
 /// are enforced by mount masks, not by shrinking the grant.
-fn allow_roots(rules: &[NormalizedRule], right: FsRight) -> BTreeSet<PathBuf> {
+fn allow_roots(rules: &[FsAccess], right: FsRight) -> BTreeSet<PathBuf> {
     rules
         .iter()
-        .filter(|rule| rule.right == right && rule.effect == RuleEffect::Allow)
-        .filter(|rule| final_effect(rules, right, &rule.path) == RuleEffect::Allow)
-        .map(|rule| rule.path.clone())
+        .filter(|rule| rule_right(rule) == right && rule_effect(rule) == RuleEffect::Allow)
+        .filter(|rule| core_explain(rules, rule_path(rule), right).allowed)
+        .map(|rule| rule_path(rule).to_path_buf())
         .collect()
 }
 
@@ -558,9 +567,9 @@ fn allow_roots(rules: &[NormalizedRule], right: FsRight) -> BTreeSet<PathBuf> {
 /// Landlock's `Refer` right on the *parent* directory — which every write
 /// grant carries — so a directory is movable exactly when write is finally
 /// allowed one level up.
-fn renameable_by_the_sandbox(rules: &[NormalizedRule], dir: &Path) -> bool {
+fn renameable_by_the_sandbox(rules: &[FsAccess], dir: &Path) -> bool {
     dir.parent()
-        .is_some_and(|parent| final_effect(rules, FsRight::Write, parent) == RuleEffect::Allow)
+        .is_some_and(|parent| core_explain(rules, parent, FsRight::Write).allowed)
 }
 
 /// Refuse policies whose paths the sandbox could relocate.
@@ -584,7 +593,7 @@ fn renameable_by_the_sandbox(rules: &[NormalizedRule], dir: &Path) -> bool {
 /// its own root — and rejects a deny buried under a directory the sandbox may
 /// freely move.
 fn reject_relocatable_policy_paths(
-    rules: &[NormalizedRule],
+    rules: &[FsAccess],
     planned: &[Planned],
     grants: [&BTreeSet<PathBuf>; 3],
 ) -> Result<()> {
@@ -776,7 +785,7 @@ impl Planned {
 /// path is pinned too, so a misplaced attachment is reachable only where the
 /// policy already allowed it.
 fn plan_masks(
-    rules: &[NormalizedRule],
+    rules: &[FsAccess],
     pins: &[Pin],
     read_grants: &BTreeSet<PathBuf>,
     write_grants: &BTreeSet<PathBuf>,
@@ -789,7 +798,7 @@ fn plan_masks(
     };
 
     // Unique rule paths in component order: ancestors before descendants.
-    let paths: BTreeSet<&Path> = rules.iter().map(|rule| rule.path.as_path()).collect();
+    let paths: BTreeSet<&Path> = rules.iter().map(rule_path).collect();
 
     let mut specials: Vec<(PathBuf, Special)> = Vec::new();
     let mut planned: Vec<Planned> = Vec::new();
@@ -805,17 +814,14 @@ fn plan_masks(
         let mut allowed = 0u8;
         let mut denied_covered = 0u8;
         for right in RIGHTS {
-            match final_effect(rules, right, path) {
+            if core_explain(rules, path, right).allowed {
                 // A final Allow always sits beneath (or on) a grant root, so
                 // Landlock permits it; nothing to check.
-                RuleEffect::Allow => allowed |= right_bit(right),
+                allowed |= right_bit(right);
+            } else if grants_for(right).iter().any(|g| path.starts_with(g)) {
                 // A final Deny only needs enforcement when a grant would
                 // otherwise cover the path.
-                RuleEffect::Deny => {
-                    if grants_for(right).iter().any(|g| path.starts_with(g)) {
-                        denied_covered |= right_bit(right);
-                    }
-                }
+                denied_covered |= right_bit(right);
             }
         }
 

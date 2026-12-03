@@ -1,5 +1,9 @@
 # 009 — One policy evaluator in core
 
+## Status
+
+Implemented 2026-12-03.
+
 Add a public, pure `explain` to core. Given a path and a right, it returns
 whether the ordered fs rules allow that right there, plus the index of the
 deciding rule (`None` means default deny). It is the executable spec of
@@ -22,3 +26,18 @@ last-rule-wins.
 - Use `explain` as a conformance oracle: each backend's integration tests
   check probe outcomes against it over a table of policies and paths,
   skipping the shapes that backend rejects.
+
+## Outcome
+
+`guardrail-core` now exposes the pure `explain` evaluator, `FsRight`, and
+`FsExplanation`. The Linux and Windows compilers use that evaluator for their
+ordered final effects instead of private copies. Backend `explain` methods
+canonicalize existing and missing query paths against the policy form used by
+enforcement; macOS, Linux, and Windows expose the same Rust operation, and
+N-API exposes it as `Sandbox.explain(path, right)`.
+
+Each backend has conformance coverage for read default-deny and re-allow
+rules, write allow/deny rules, execute access, rule indices, and missing
+query suffixes. Linux integration tests were run on the current host; the
+macOS and Windows integration tests were cross-target checked here and remain
+for their native CI runners.

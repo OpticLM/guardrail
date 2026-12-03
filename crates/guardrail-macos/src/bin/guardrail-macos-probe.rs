@@ -27,6 +27,16 @@ fn main() {
                 }
             }
         }
+        "write-file" => {
+            let path = args.get(2).map(String::as_str).unwrap_or("");
+            match std::fs::write(path, b"guardrail") {
+                Ok(()) => exit(0),
+                Err(err) => {
+                    eprintln!("write-file failed: {err}");
+                    exit(3);
+                }
+            }
+        }
         "read-fd" => {
             let Some(fd) = args.get(2).and_then(|s| s.parse::<libc::c_int>().ok()) else {
                 exit(2);
@@ -102,7 +112,7 @@ fn main() {
         }
         _ => {
             eprintln!(
-                "usage: guardrail-macos-probe <noop|echo-env|read-file|read-fd|socket-inet|tcp-connect|apply-profile> [arg]"
+                "usage: guardrail-macos-probe <noop|echo-env|read-file|write-file|read-fd|socket-inet|tcp-connect|apply-profile> [arg]"
             );
             exit(2);
         }

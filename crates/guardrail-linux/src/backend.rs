@@ -1,6 +1,9 @@
 use std::os::unix::process::CommandExt;
 
-use guardrail_core::{Backend, Error, Result, SandboxChild, SandboxCommand, SandboxConfig};
+use guardrail_core::{
+    Backend, Error, FsExplanation, FsRight, Result, SandboxChild, SandboxCommand, SandboxConfig,
+    canonicalize_for_explain, explain,
+};
 
 use crate::{fs, ipc, net, ns, rlimit, seccomp, support};
 
@@ -122,6 +125,12 @@ impl Backend for LinuxBackend {
 
         let child = command.spawn().map_err(Error::Spawn)?;
         Ok(SandboxChild::from_child(child))
+    }
+
+    fn explain(&self, path: &std::path::Path, right: FsRight) -> Result<FsExplanation> {
+        let path = canonicalize_for_explain(path)
+            .map_err(|err| Error::confinement("policy-explain", err))?;
+        Ok(explain(&self.fs_rules.normalized, &path, right))
     }
 }
 

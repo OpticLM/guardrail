@@ -59,6 +59,21 @@ spawned with `stdin: 'pipe'`. See
 [Streaming stdio for LLM tool loops](#streaming-stdio-for-llm-tool-loops) for
 the interactive patterns.
 
+## Explaining filesystem decisions
+
+Use `sandbox.explain(path, right)` to ask which ordered filesystem rule the
+backend uses for a path without spawning a child:
+
+```js
+const decision = sandbox.explain('/tmp/work/secrets.txt', 'read')
+// { allowed: false, ruleIndex: 3 }
+```
+
+`right` is `'read'`, `'write'`, or `'execute'`. `ruleIndex` is zero-based in
+the `fs` array, and is absent when the default deny decides the result. The
+query is canonicalized like the backend's policy paths; a missing path uses
+its longest existing ancestor and keeps the remaining suffix.
+
 ## Streaming stdio for LLM tool loops
 
 The stdio surface is built for the agent use case: a host that spawns a

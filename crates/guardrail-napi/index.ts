@@ -92,6 +92,11 @@ export class Sandbox {
   ): SandboxChild {
     return wrapSandboxChild(this.#native.spawn(command, args, options), options)
   }
+
+  /** Explain which filesystem rule decides `right` at `path`. */
+  explain(path: string, right: binding.FsRight): binding.FsExplanation {
+    return this.#native.explain(path, right)
+  }
 }
 
 /** Spawn `command` (with `args`) confined by one-shot `options`. */

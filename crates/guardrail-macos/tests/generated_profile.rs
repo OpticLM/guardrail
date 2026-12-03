@@ -3,7 +3,7 @@
 use std::fmt;
 use std::process::ExitStatus;
 
-use guardrail_core::{Backend, Error, FsAccess, NetworkPolicy, SandboxConfig, StdioMode};
+use guardrail_core::{Backend, Error, FsAccess, FsRight, NetworkPolicy, SandboxConfig, StdioMode};
 use guardrail_macos::MacosBackend;
 
 mod common;
@@ -70,6 +70,104 @@ fn loopback_listener() -> (std::net::TcpListener, String) {
 fn target_binary_runs_with_explicit_runtime_grants() {
     let config = common::base();
     assert_allowed(&config, &["noop"]);
+}
+
+#[test]
+fn explanation_matches_probe_outcomes() {
+    let temp_dir = TempDir::create("explain");
+    let public = temp_dir.write("public.txt", b"public");
+    let secret = temp_dir.write("secret.txt", b"secret");
+
+    let mut config = common::base();
+    let root_index = config.fs.len();
+    config.fs.push(FsAccess::ReadAllow(temp_dir.path().into()));
+    let secret_index = config.fs.len();
+    config.fs.push(FsAccess::ReadDeny(secret.clone()));
+    let public_index = config.fs.len();
+    config.fs.push(FsAccess::ReadAllow(public.clone()));
+
+    let backend = MacosBackend::new(config).expect("backend");
+    for (path, expected, rule_index) in [
+        (&public, true, Some(public_index)),
+        (&secret, false, Some(secret_index)),
+    ] {
+        let explanation = backend.explain(path, FsRight::Read).expect("explanation");
+        assert_eq!(explanation.allowed, expected, "path {path:?}");
+        assert_eq!(explanation.rule_index, rule_index, "path {path:?}");
+
+        let mut command = common::probe(&["read-file", path.to_str().unwrap()]);
+        command.stdout = StdioMode::Null;
+        command.stderr = StdioMode::Null;
+        let mut child = backend.spawn(command).expect("spawn");
+        assert_eq!(
+            child.wait().expect("wait").success(),
+            expected,
+            "path {path:?}"
+        );
+    }
+
+    let future = temp_dir.path().join("future.txt");
+    let explanation = backend
+        .explain(&future, FsRight::Read)
+        .expect("explanation for nonexistent path");
+    assert_eq!(explanation.rule_index, Some(root_index));
+    assert!(explanation.allowed);
+
+    let outside = TempDir::create("explain-outside");
+    let outside_file = outside.write("outside.txt", b"outside");
+    let explanation = backend
+        .explain(&outside_file, FsRight::Read)
+        .expect("default-deny explanation");
+    assert_eq!(
+        explanation,
+        guardrail_core::FsExplanation {
+            allowed: false,
+            rule_index: None,
+        }
+    );
+    let mut command = common::probe(&["read-file", outside_file.to_str().unwrap()]);
+    command.stdout = StdioMode::Null;
+    command.stderr = StdioMode::Null;
+    let mut child = backend.spawn(command).expect("spawn");
+    assert!(!child.wait().expect("wait").success());
+
+    let execute_explanation = backend
+        .explain(&common::probe_path(), FsRight::Execute)
+        .expect("execute explanation");
+    assert!(execute_explanation.allowed);
+    assert!(execute_explanation.rule_index.is_some());
+    let mut child = backend.spawn(common::probe(&["noop"])).expect("spawn");
+    assert!(child.wait().expect("wait").success());
+
+    let mut write_config = common::base();
+    let write_root_index = write_config.fs.len();
+    write_config.fs.extend([
+        FsAccess::ReadAllow(temp_dir.path().into()),
+        FsAccess::WriteAllow(temp_dir.path().into()),
+    ]);
+    let write_deny_index = write_config.fs.len();
+    write_config.fs.push(FsAccess::WriteDeny(secret.clone()));
+    let write_backend = MacosBackend::new(write_config).expect("write backend");
+    for (path, expected, rule_index) in [
+        (&public, true, Some(write_root_index + 1)),
+        (&secret, false, Some(write_deny_index)),
+    ] {
+        let explanation = write_backend
+            .explain(path, FsRight::Write)
+            .expect("write explanation");
+        assert_eq!(explanation.allowed, expected, "path {path:?}");
+        assert_eq!(explanation.rule_index, rule_index, "path {path:?}");
+
+        let mut command = common::probe(&["write-file", path.to_str().unwrap()]);
+        command.stdout = StdioMode::Null;
+        command.stderr = StdioMode::Null;
+        let mut child = write_backend.spawn(command).expect("spawn");
+        assert_eq!(
+            child.wait().expect("wait").success(),
+            expected,
+            "path {path:?}"
+        );
+    }
 }
 
 #[test]

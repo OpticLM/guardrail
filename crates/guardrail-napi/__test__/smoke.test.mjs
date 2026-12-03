@@ -28,6 +28,23 @@ test('probeSupport passes on CI-supported machines', () => {
   guardrail.probeSupport()
 })
 
+test('explains ordered filesystem decisions (Unix)', { skip: process.platform === 'win32' }, async () => {
+  const sandbox = await guardrail.Sandbox.build({
+    fs: [
+      { kind: 'read-allow', path: '/usr/bin' },
+      { kind: 'execute-allow', path: '/usr/bin' },
+    ],
+    network: 'full',
+  })
+
+  assert.deepEqual(sandbox.explain('/usr/bin/true', 'execute'), {
+    allowed: true,
+    ruleIndex: 1,
+  })
+  assert.equal(sandbox.explain('/tmp/guardrail-missing', 'read').allowed, false)
+  assert.equal(sandbox.explain('/tmp/guardrail-missing', 'read').ruleIndex, undefined)
+})
+
 test('spawns a sandboxed child and reports a clean exit (Unix)', { skip: process.platform === 'win32' }, async () => {
   // /usr/bin/true is a simple dynamically-linked binary that exits 0.
   // Grant read+execute on the root so the dynamic linker can load libc/ld.so

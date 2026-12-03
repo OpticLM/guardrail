@@ -10,7 +10,7 @@
 
 use std::os::unix::fs::PermissionsExt;
 
-use guardrail_core::{Backend, Error, FsAccess, SandboxCommand};
+use guardrail_core::{Backend, Error, FsAccess, FsRight, SandboxCommand};
 use guardrail_linux::LinuxBackend;
 use tempfile::TempDir;
 
@@ -37,6 +37,110 @@ fn target_binary_runs_with_explicit_runtime_grants() {
         allowed(&config, &["echo-env", "PATH"]),
         "the sandboxed binary must run when read and execute are explicitly granted"
     );
+}
+
+#[test]
+fn explanation_matches_probe_outcomes() {
+    if !common::landlock_enforced() {
+        eprintln!("skipping: Landlock not enforced on this kernel");
+        return;
+    }
+    if let Some(reason) = common::mount_masking_unsupported_reason() {
+        eprintln!("skipping: {reason}");
+        return;
+    }
+
+    let temp = TempDir::new().unwrap();
+    let public = temp.path().join("public.txt");
+    let secret = temp.path().join("secret.txt");
+    std::fs::write(&public, b"public").unwrap();
+    std::fs::write(&secret, b"secret").unwrap();
+
+    let mut config = common::base();
+    let root_index = config.fs.len();
+    config.fs.push(FsAccess::ReadAllow(temp.path().into()));
+    let secret_index = config.fs.len();
+    config.fs.push(FsAccess::ReadDeny(secret.clone()));
+    let public_index = config.fs.len();
+    config.fs.push(FsAccess::ReadAllow(public.clone()));
+
+    let backend = LinuxBackend::new(config).expect("backend");
+    for (path, expected, rule_index) in [
+        (&public, true, Some(public_index)),
+        (&secret, false, Some(secret_index)),
+    ] {
+        let explanation = backend.explain(path, FsRight::Read).expect("explanation");
+        assert_eq!(explanation.allowed, expected, "path {path:?}");
+        assert_eq!(explanation.rule_index, rule_index, "path {path:?}");
+
+        let command = probe(&["read-file", path.to_str().unwrap()]);
+        let mut child = backend.spawn(command).expect("spawn");
+        assert_eq!(
+            child.wait().expect("wait").success(),
+            expected,
+            "path {path:?}"
+        );
+    }
+
+    let future = temp.path().join("future.txt");
+    let explanation = backend
+        .explain(&future, FsRight::Read)
+        .expect("explanation for nonexistent path");
+    assert_eq!(explanation.rule_index, Some(root_index));
+    assert!(explanation.allowed);
+
+    let outside = TempDir::new().unwrap();
+    let outside_file = outside.path().join("outside.txt");
+    std::fs::write(&outside_file, b"outside").unwrap();
+    let explanation = backend
+        .explain(&outside_file, FsRight::Read)
+        .expect("default-deny explanation");
+    assert_eq!(
+        explanation,
+        guardrail_core::FsExplanation {
+            allowed: false,
+            rule_index: None,
+        }
+    );
+    let command = probe(&["read-file", outside_file.to_str().unwrap()]);
+    let mut child = backend.spawn(command).expect("spawn");
+    assert!(!child.wait().expect("wait").success());
+
+    let execute_explanation = backend
+        .explain(&common::probe_path(), FsRight::Execute)
+        .expect("execute explanation");
+    assert!(execute_explanation.allowed);
+    assert!(execute_explanation.rule_index.is_some());
+    let mut child = backend.spawn(probe(&["fork"])).expect("spawn");
+    assert!(child.wait().expect("wait").success());
+
+    let mut write_config = common::base();
+    let write_root_index = write_config.fs.len();
+    write_config.fs.extend([
+        FsAccess::ReadAllow(temp.path().into()),
+        FsAccess::WriteAllow(temp.path().into()),
+    ]);
+    let write_deny_index = write_config.fs.len();
+    write_config.fs.push(FsAccess::WriteDeny(secret.clone()));
+    let write_backend = LinuxBackend::new(write_config).expect("write backend");
+    for (path, expected, rule_index) in [
+        (&public, true, Some(write_root_index + 1)),
+        (&secret, false, Some(write_deny_index)),
+    ] {
+        let explanation = write_backend
+            .explain(path, FsRight::Write)
+            .expect("write explanation");
+        assert_eq!(explanation.allowed, expected, "path {path:?}");
+        assert_eq!(explanation.rule_index, rule_index, "path {path:?}");
+
+        let command = probe(&["write-file", path.to_str().unwrap()]);
+        let mut child = write_backend.spawn(command).expect("spawn");
+        assert_eq!(
+            child.wait().expect("wait").success(),
+            expected,
+            "path {path:?}"
+        );
+    }
 }
 
 #[test]
