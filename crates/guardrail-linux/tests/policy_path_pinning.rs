@@ -16,10 +16,10 @@
 //!   within a live backend a redirected path can never be confined by mistake
 //!   — Landlock holds the descriptor, and the child checks each mask target
 //!   against the identity the parent recorded;
-//! * pinning is in-process, so it cannot survive the sandbox exiting. Policy
-//!   shapes whose paths the sandbox could relocate are therefore refused at
-//!   compile time, because a decoy staged in one run would otherwise be
-//!   confined by the next.
+//! * pinning is in-process, so it cannot survive the sandbox exiting. Every
+//!   directory the sandbox could rename to relocate a policy path is therefore
+//!   held in place by a mount, because a decoy staged in one run would
+//!   otherwise be confined by the next.
 //!
 //! Every attacker step below runs *inside* the sandbox, so nothing here relies
 //! on host privileges the confined process would not have.
@@ -53,51 +53,62 @@ fn build(config: &SandboxConfig) -> LinuxBackend {
     LinuxBackend::new(config.clone()).expect("backend")
 }
 
-#[track_caller]
-#[expect(
-    clippy::panic,
-    reason = "a policy that compiles when it must not is a test failure"
-)]
-fn expect_refused(config: &SandboxConfig, because: &str) {
-    match LinuxBackend::new(config.clone()) {
-        Err(Error::Unsupported(reason)) => assert!(
-            reason.contains("durable"),
-            "expected a durability refusal, got: {reason}"
-        ),
-        Err(other) => panic!("expected Unsupported, got {other:?}"),
-        Ok(_) => panic!("{because}"),
-    }
-}
-
-/// A deny buried under a directory the sandbox may rename cannot be enforced
-/// beyond the life of the backend: the child moves the directory aside, leaves
-/// a decoy at the old name, and the *next run* of the same policy masks the
-/// decoy. The shape is refused instead of being silently unenforceable later.
+/// A deny buried under a directory the sandbox may write holds beyond the life
+/// of the backend: the child cannot move the directory aside and leave a decoy
+/// for the next run of the same policy to mask, and the directory loses nothing
+/// else by being held.
 #[test]
-fn write_deny_beneath_a_movable_directory_is_refused() {
+fn a_writable_directory_above_a_deny_is_held_in_place() {
+    if !enforced() {
+        return;
+    }
+
     let tmp = TempDir::new().unwrap();
     let vault = tmp.path().join("vault");
     let locked = vault.join("locked");
+    let aside = tmp.path().join("aside");
     std::fs::create_dir_all(&locked).unwrap();
+    let precious = locked.join("precious.txt");
+    std::fs::write(&precious, b"original").unwrap();
 
     let mut config = common::base();
     config.fs.extend([
         FsAccess::ReadAllow(tmp.path().into()),
         FsAccess::WriteAllow(tmp.path().into()),
-        // `vault` sits inside the write-allowed root, so the sandbox can move it.
         FsAccess::WriteDeny(locked),
     ]);
+    let session = build(&config);
 
-    expect_refused(
-        &config,
-        "a deny under a sandbox-movable directory must not compile",
+    assert!(
+        !run(
+            &session,
+            &[
+                "rename-file",
+                vault.to_str().unwrap(),
+                aside.to_str().unwrap()
+            ],
+        ),
+        "the directory above the deny cannot be moved aside"
     );
+    let new = vault.join("new.txt");
+    assert!(
+        run(&session, &["write-file", new.to_str().unwrap()]),
+        "the directory above the deny stays writable"
+    );
+    assert!(new.exists(), "what is written there reaches the host");
+
+    drop(session);
+    let next_day = build(&config);
+    assert!(
+        !run(&next_day, &["write-file", precious.to_str().unwrap()]),
+        "the deny holds after a cold restart"
+    );
+    assert_eq!(std::fs::read(&precious).unwrap(), b"original");
 }
 
-/// The remedy the refusal suggests: deny write on the intermediate directory
-/// too. That makes it a mount point, and renaming a mount point fails with
-/// `EBUSY`, so nothing on the way to the deny can be relocated — and the deny
-/// therefore still holds after the sandbox is torn down and rebuilt.
+/// Denying write on the intermediate directory too leaves nothing to hold: the
+/// mask is itself a mount point, so nothing on the way to the inner deny can be
+/// relocated, and it still holds after the sandbox is torn down and rebuilt.
 #[test]
 fn denying_the_directory_above_makes_the_deny_durable() {
     if !enforced() {
@@ -181,33 +192,52 @@ fn denying_the_directory_above_makes_the_deny_durable() {
     );
 }
 
-/// The same defect on the allow side: an allow root nested inside a
-/// write-allowed directory can be swapped for a symlink between runs, and the
-/// next run would issue its Landlock grant over whatever the name then points
-/// at. Refused for the same reason.
+/// The same on the allow side: an allow root nested inside a write-allowed
+/// directory could be swapped for a symlink between runs, and the next run
+/// would issue its Landlock grant over whatever the name then points at.
 #[test]
-fn allow_root_inside_a_writable_directory_is_refused() {
+fn an_allow_root_inside_a_writable_directory_is_held_in_place() {
+    if !enforced() {
+        return;
+    }
+
     let tmp = TempDir::new().unwrap();
     let work = tmp.path().join("work");
     let sub = work.join("sub");
     std::fs::create_dir_all(&sub).unwrap();
+    let readable = sub.join("readable.txt");
+    std::fs::write(&readable, b"readable").unwrap();
 
     let mut config = common::base();
-    config
-        .fs
-        .extend([FsAccess::ReadAllow(sub), FsAccess::WriteAllow(work)]);
+    config.fs.extend([
+        FsAccess::ReadAllow(sub.clone()),
+        FsAccess::WriteAllow(work.clone()),
+    ]);
+    let backend = build(&config);
 
-    expect_refused(
-        &config,
-        "an allow root the sandbox can rename must not compile",
+    assert!(
+        !run(
+            &backend,
+            &[
+                "redirect-path",
+                sub.to_str().unwrap(),
+                work.join("aside").to_str().unwrap(),
+                "/etc",
+            ],
+        ),
+        "the allow root cannot be moved aside and redirected"
+    );
+    assert!(
+        run(&backend, &["read-file", readable.to_str().unwrap()]),
+        "the allow root is readable"
     );
 }
 
-/// The check must not reject the shapes people actually write. A deny directly
-/// beneath its write-allowed root is durable: moving the root needs rights on
-/// the root's parent, which the policy never grants.
+/// The shapes people actually write. A deny directly beneath its write-allowed
+/// root is durable by itself: moving the root needs rights on the root's
+/// parent, which the policy never grants.
 #[test]
-fn ordinary_project_shapes_stay_accepted() {
+fn ordinary_project_shapes_are_enforced() {
     if !enforced() {
         return;
     }

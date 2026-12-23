@@ -123,7 +123,8 @@ impl Pin {
 #[derive(Debug)]
 pub(crate) struct CompiledRules {
     pub(crate) normalized: Vec<FsAccess>,
-    /// Every distinct rule path, sorted, so a path's pin index is stable.
+    /// Every distinct rule path, and every directory the mount plan holds in
+    /// place on the way to one.
     pins: Vec<Pin>,
     read_paths: BTreeSet<PathBuf>,
     write_paths: BTreeSet<PathBuf>,
@@ -151,13 +152,14 @@ impl CompiledRules {
 /// where every rule path is pinned (see [`Pin`]).
 pub(crate) fn compile(rules: &[FsAccess]) -> Result<CompiledRules> {
     let normalized = normalize_rules(rules)?;
-    let pins = pin_rule_paths(&normalized)?;
+    let mut pins = Vec::new();
+    pin_paths(&mut pins, normalized.iter().map(rule_path))?;
     let read_paths = allow_roots(&normalized, FsRight::Read);
     let write_paths = allow_roots(&normalized, FsRight::Write);
     let execute_paths = allow_roots(&normalized, FsRight::Execute);
     let mount_plan = plan_masks(
         &normalized,
-        &pins,
+        &mut pins,
         &read_paths,
         &write_paths,
         &execute_paths,
@@ -172,47 +174,44 @@ pub(crate) fn compile(rules: &[FsAccess]) -> Result<CompiledRules> {
     })
 }
 
-/// Open one `O_PATH` descriptor per distinct rule path. Sorted, so a path's
-/// index into the result is stable for the mask plan that references it.
-fn pin_rule_paths(rules: &[FsAccess]) -> Result<Vec<Pin>> {
-    let paths: BTreeSet<&Path> = rules.iter().map(rule_path).collect();
-    paths
-        .into_iter()
-        .map(|path| {
-            let c_path = mount_cstring(path)?;
-            // SAFETY: the path is NUL-terminated and the flags are scalar.
-            let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
-            if fd < 0 {
-                return Err(Error::confinement(
-                    "landlock",
-                    std::io::Error::last_os_error(),
-                ));
-            }
-            Ok(Pin {
-                path: path.to_path_buf(),
-                // SAFETY: `fd` was just returned by a successful `open` and is
-                // owned by nothing else.
-                fd: unsafe { OwnedFd::from_raw_fd(fd) },
-            })
-        })
-        .collect()
+/// Open one `O_PATH` descriptor per distinct path in `paths` that `pins` does
+/// not hold yet.
+fn pin_paths<'a>(pins: &mut Vec<Pin>, paths: impl Iterator<Item = &'a Path>) -> Result<()> {
+    for path in paths.collect::<BTreeSet<_>>() {
+        if pins.iter().any(|pin| pin.path == path) {
+            continue;
+        }
+        let c_path = mount_cstring(path)?;
+        // SAFETY: the path is NUL-terminated and the flags are scalar.
+        let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return Err(Error::confinement(
+                "landlock",
+                std::io::Error::last_os_error(),
+            ));
+        }
+        pins.push(Pin {
+            path: path.to_path_buf(),
+            // SAFETY: `fd` was just returned by a successful `open` and is
+            // owned by nothing else.
+            fd: unsafe { OwnedFd::from_raw_fd(fd) },
+        });
+    }
+    Ok(())
 }
 
-/// The pin index of a rule path. Every path reaching this came from the same
-/// normalized rule set the pins were built from.
-fn pin_index(pins: &[Pin], path: &Path) -> usize {
+/// The pin of `path`. Every path reaching this was pinned: a rule path before
+/// the mount plan was made, a held directory as it was.
+fn pin_of<'a>(pins: &'a [Pin], path: &Path) -> &'a Pin {
     pins.iter()
-        .position(|pin| pin.path == path)
-        .expect("every rule path is pinned")
+        .find(|pin| pin.path == path)
+        .expect("every path the policy names is pinned")
 }
 
 /// The masking target for a rule path: the path the child re-resolves in its
 /// own mount namespace, plus the identity that resolution must produce.
 fn target_for(pins: &[Pin], path: &Path) -> Result<ns::Target> {
-    let pin = pins
-        .get(pin_index(pins, path))
-        .expect("pin_index returns an in-range index");
-    let (dev, ino) = pin.identity()?;
+    let (dev, ino) = pin_of(pins, path).identity()?;
     Ok(ns::Target {
         path: mount_cstring(path)?,
         dev,
@@ -553,13 +552,17 @@ fn rule_effect(rule: &FsAccess) -> RuleEffect {
 
 /// The Landlock grants for `right`: every allow-rule path whose final ordered
 /// effect is still Allow. Grants are wholesale — deny boundaries beneath them
-/// are enforced by mount masks, not by shrinking the grant.
+/// are enforced by mount masks, not by shrinking the grant. An allow whose
+/// parent directory is allowed the same right adds nothing to the grant that
+/// covers the parent, so it is no root of its own.
 fn allow_roots(rules: &[FsAccess], right: FsRight) -> BTreeSet<PathBuf> {
+    let allowed = |path: &Path| core_explain(rules, path, right).allowed;
     rules
         .iter()
         .filter(|rule| rule_right(rule) == right && rule_effect(rule) == RuleEffect::Allow)
-        .filter(|rule| core_explain(rules, rule_path(rule), right).allowed)
-        .map(|rule| rule_path(rule).to_path_buf())
+        .map(rule_path)
+        .filter(|path| allowed(path) && !path.parent().is_some_and(allowed))
+        .map(Path::to_path_buf)
         .collect()
 }
 
@@ -572,31 +575,29 @@ fn renameable_by_the_sandbox(rules: &[FsAccess], dir: &Path) -> bool {
         .is_some_and(|parent| core_explain(rules, parent, FsRight::Write).allowed)
 }
 
-/// Refuse policies whose paths the sandbox could relocate.
+/// The directories the sandbox could rename to relocate a policy path, each to
+/// be held in place by a mount of its own.
 ///
 /// Masks and grants are bound to inodes, not names, so within one sandbox a
 /// rename changes nothing: a mount travels with the directory it is glued to,
 /// and a spawn whose target stopped naming its compiled inode is refused. But
-/// the rename outlives the process. A child can move a directory aside, leave
+/// the rename outlives the process. A child could move a directory aside, leave
 /// a decoy at the old name, and wait — a later run compiles this same policy
 /// against the rewritten tree, and its grant or mask lands on the decoy while
 /// the real data sits beside it under the surrounding allow rule. Pinning
 /// inside one process cannot see that, and persisting inode identity across
 /// runs would break on every legitimate `git checkout` or editor rewrite.
 ///
-/// So the shape is rejected up front. A policy path is safe when neither it
-/// nor any directory above it can be renamed by the sandbox, which holds when
-/// each is either a mount point in this plan (renaming one fails with `EBUSY`)
-/// or sits where the policy grants no write on its parent. That keeps the
-/// common shapes — `WriteAllow(project)` with `WriteDeny(project/.git)` is
-/// fine, because moving `project` needs rights the policy never grants above
-/// its own root — and rejects a deny buried under a directory the sandbox may
-/// freely move.
-fn reject_relocatable_policy_paths(
+/// A policy path is safe when neither it nor any directory above it can be
+/// renamed by the sandbox, which holds when each is either a mount point
+/// (renaming one fails with `EBUSY`) or sits where the policy grants no write
+/// on its parent. Every other one is returned here, and becomes a mount point
+/// by being bound over itself, with every right it had.
+fn relocatable_directories(
     rules: &[FsAccess],
     planned: &[Planned],
     grants: [&BTreeSet<PathBuf>; 3],
-) -> Result<()> {
+) -> BTreeSet<PathBuf> {
     let mounted: BTreeSet<&Path> = planned
         .iter()
         .filter(|entry| entry.is_mount())
@@ -605,54 +606,15 @@ fn reject_relocatable_policy_paths(
 
     // Everything the policy identifies by path and must still identify next
     // run: the Landlock grant roots and every masked deny boundary.
-    let policy_paths: BTreeSet<&Path> = grants
+    grants
         .into_iter()
         .flatten()
         .map(PathBuf::as_path)
         .chain(mounted.iter().copied())
-        .collect();
-
-    for path in policy_paths {
-        let mut candidate = Some(path);
-        while let Some(dir) = candidate {
-            if !mounted.contains(dir) && renameable_by_the_sandbox(rules, dir) {
-                return Err(Error::Unsupported(not_durable(path, dir)));
-            }
-            candidate = dir.parent();
-        }
-    }
-    Ok(())
-}
-
-/// The refusal [`reject_relocatable_policy_paths`] raises, phrased for whether
-/// the movable directory is the rule path itself or one above it.
-fn not_durable(path: &Path, dir: &Path) -> String {
-    let common = "A child can move it aside, leave a decoy at the old name, and \
-                  a later run of this policy would confine the decoy instead of \
-                  the real path.";
-    if path == dir {
-        format!(
-            "cannot enforce this ordered policy on Linux: the rule for `{}` is \
-             not durable, because the sandbox may rename it — write is allowed \
-             on its parent. {common} Deny write on `{}` too, which makes it a \
-             mount point that cannot be renamed, or keep it out of a \
-             write-allowed subtree",
-            path.display(),
-            path.display()
-        )
-    } else {
-        format!(
-            "cannot enforce this ordered policy on Linux: the rule for `{}` is \
-             not durable, because the sandbox may rename `{}` on the way to it \
-             — write is allowed on that directory's parent. {common} Deny write \
-             on `{}` as well, which makes it a mount point that cannot be \
-             renamed, or keep `{}` out of a write-allowed subtree",
-            path.display(),
-            dir.display(),
-            dir.display(),
-            path.display()
-        )
-    }
+        .flat_map(Path::ancestors)
+        .filter(|dir| !mounted.contains(dir) && renameable_by_the_sandbox(rules, dir))
+        .map(Path::to_path_buf)
+        .collect()
 }
 
 /// How a rule path already processed shapes the paths beneath it.
@@ -744,7 +706,7 @@ impl Planned {
     /// Whether this operation installs a mount at its path. Renaming a mount
     /// point fails with `EBUSY`, so a mount on the way to a policy path is
     /// what keeps the sandbox from relocating it — see
-    /// [`reject_relocatable_policy_paths`]. Skeletons are plain entries
+    /// [`relocatable_directories`]. Skeletons are plain entries
     /// created inside a hiding tmpfs, not mounts.
     fn is_mount(&self) -> bool {
         match self {
@@ -786,7 +748,7 @@ impl Planned {
 /// policy already allowed it.
 fn plan_masks(
     rules: &[FsAccess],
-    pins: &[Pin],
+    pins: &mut Vec<Pin>,
     read_grants: &BTreeSet<PathBuf>,
     write_grants: &BTreeSet<PathBuf>,
     execute_grants: &BTreeSet<PathBuf>,
@@ -923,9 +885,18 @@ fn plan_masks(
         planned.push(Planned::SkeletonDir(dir.clone()));
     }
 
-    // Every mount this plan installs is known now, so the durability of the
-    // paths it is all keyed on can be settled before anything else is built.
-    reject_relocatable_policy_paths(rules, &planned, [read_grants, write_grants, execute_grants])?;
+    // Every mask is known now, and with them which directories on the way to a
+    // policy path are still free to move.
+    let held =
+        relocatable_directories(rules, &planned, [read_grants, write_grants, execute_grants]);
+    pin_paths(pins, held.iter().map(PathBuf::as_path))?;
+    for path in held {
+        planned.push(Planned::Restrict {
+            recursive: is_directory(&pin_of(pins, &path).fd)?,
+            path,
+            rights: 0,
+        });
+    }
 
     planned.sort_by(|a, b| {
         let key = |p: &Planned| (p.path().components().count(), p.rank());
@@ -1010,9 +981,7 @@ fn add_pinned_rules(
     access: BitFlags<AccessFs>,
 ) -> Result<()> {
     for path in paths {
-        let pin = pins
-            .get(pin_index(pins, path))
-            .expect("pin_index returns an in-range index");
+        let pin = pin_of(pins, path);
         let access = if is_directory(&pin.fd)? {
             access
         } else {
@@ -1211,22 +1180,43 @@ mod tests {
         );
     }
 
+    /// The operation that holds `path` in place: a bind over itself that
+    /// strips nothing.
+    fn held(compiled: &CompiledRules, path: &Path) -> ns::MaskOp {
+        ns::MaskOp::Restrict {
+            target: compiled.target(path),
+            attr_set: 0,
+            recursive: true,
+        }
+    }
+
     #[test]
-    fn deny_beneath_a_sandbox_movable_directory_is_unsupported() {
+    fn a_movable_directory_above_a_deny_is_held_in_place() {
         let temp = tempfile::tempdir().unwrap();
         let vault = temp.path().join("vault");
         let locked = vault.join("locked");
         std::fs::create_dir_all(&locked).unwrap();
 
-        // `vault` is inside the write grant, so the sandbox can rename it and
+        // `vault` is inside the write grant, so the sandbox could rename it and
         // stage a decoy that a later run of this policy would mask instead.
-        let result = compile(&[
+        let compiled = compile(&[
             FsAccess::ReadAllow(temp.path().into()),
             FsAccess::WriteAllow(temp.path().into()),
-            FsAccess::WriteDeny(locked),
-        ]);
+            FsAccess::WriteDeny(locked.clone()),
+        ])
+        .unwrap();
 
-        assert!(matches!(result, Err(Error::Unsupported(_))), "{result:?}");
+        assert_eq!(
+            compiled.mount_plan.ops,
+            vec![
+                held(&compiled, &vault),
+                ns::MaskOp::Restrict {
+                    target: compiled.target(&locked),
+                    attr_set: ns::MOUNT_ATTR_RDONLY,
+                    recursive: true,
+                }
+            ]
+        );
     }
 
     #[test]
@@ -1285,32 +1275,48 @@ mod tests {
     }
 
     #[test]
-    fn allow_root_inside_a_write_grant_is_unsupported() {
+    fn an_allow_root_inside_a_write_grant_is_held_in_place() {
         let temp = tempfile::tempdir().unwrap();
         let work = temp.path().join("work");
         let sub = work.join("sub");
         std::fs::create_dir_all(&sub).unwrap();
 
-        // The sandbox can rename `sub`, so a later run's Landlock grant would
+        // The sandbox could rename `sub`, so a later run's Landlock grant would
         // be issued over whatever the name points at by then.
-        let result = compile(&[FsAccess::ReadAllow(sub), FsAccess::WriteAllow(work)]);
+        let compiled =
+            compile(&[FsAccess::ReadAllow(sub.clone()), FsAccess::WriteAllow(work)]).unwrap();
 
-        assert!(matches!(result, Err(Error::Unsupported(_))), "{result:?}");
+        assert_eq!(compiled.mount_plan.ops, vec![held(&compiled, &sub)]);
     }
 
     #[test]
-    fn read_only_policies_are_never_relocatable() {
+    fn an_allow_its_parent_already_carries_is_no_root_and_needs_no_mount() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("node_modules/.bin");
+        std::fs::create_dir_all(&bin).unwrap();
+
+        let compiled = compile(&[
+            FsAccess::ReadAllow(bin),
+            FsAccess::ReadAllow(temp.path().into()),
+            FsAccess::WriteAllow(temp.path().into()),
+        ])
+        .unwrap();
+
+        assert_eq!(compiled.read_paths, BTreeSet::from([canon(temp.path())]));
+        assert!(compiled.mount_plan.is_empty());
+    }
+
+    #[test]
+    fn a_policy_that_grants_no_write_holds_nothing() {
         let temp = tempfile::tempdir().unwrap();
         let work = temp.path().join("work");
         let sub = work.join("sub");
         std::fs::create_dir_all(&sub).unwrap();
 
-        // Without a write grant the sandbox cannot rename anything, so nesting
-        // is fine however deep it goes.
-        let compiled =
-            compile(&[FsAccess::ReadAllow(work), FsAccess::ReadAllow(sub.clone())]).unwrap();
+        // Without a write grant the sandbox cannot rename anything.
+        let compiled = compile(&[FsAccess::ReadAllow(work), FsAccess::ExecuteAllow(sub)]).unwrap();
 
-        assert!(compiled.read_paths.contains(&canon(&sub)));
+        assert!(compiled.mount_plan.is_empty());
     }
 
     #[test]

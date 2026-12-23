@@ -132,7 +132,8 @@ pub(crate) enum MaskOp {
     Attach { slot: usize, path: CString },
     /// Clone the target subtree and re-attach it over itself with rights
     /// stripped via mount attributes (`MOUNT_ATTR_RDONLY` /
-    /// `MOUNT_ATTR_NOEXEC`).
+    /// `MOUNT_ATTR_NOEXEC`). Stripping none still makes the target a mount
+    /// point, which cannot be renamed.
     Restrict {
         target: Target,
         attr_set: u64,
