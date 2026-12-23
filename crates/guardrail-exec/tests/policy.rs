@@ -15,6 +15,7 @@ fn a_full_policy_maps_onto_every_config_field() {
 network = "outbound-only"
 linux-unix-sockets = ["/run/dbus/system_bus_socket"]
 linux-user-namespaces = "allow"
+linux-audit-denials = true
 darwin-sandbox-profiles = ["/etc/guardrail/dev.sb"]
 windows-cache-namespace = "build"
 windows-manifest-dir = 'C:\ProgramData\guardrail'
@@ -65,6 +66,7 @@ PATH = "/usr/bin"
         env: BTreeMap::from([("PATH".to_owned(), "/usr/bin".to_owned())]),
         linux_unix_sockets: vec![PathBuf::from("/run/dbus/system_bus_socket")],
         linux_user_namespaces: UserNamespacePolicy::Allow,
+        linux_audit_denials: true,
         darwin_sandbox_profiles: vec![PathBuf::from("/etc/guardrail/dev.sb")],
         windows_cache_namespace: Some("build".to_owned()),
         windows_manifest_dir: Some(PathBuf::from(r"C:\ProgramData\guardrail")),
