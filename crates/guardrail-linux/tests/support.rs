@@ -22,7 +22,7 @@ fn backend_construction_fails_closed_without_kernel_support() {
     let result = LinuxBackend::new(common::base());
     match (LinuxBackend::probe_support(), result) {
         (Ok(()), Ok(_)) => {}
-        (Ok(()), Err(e)) => panic!("backend must build on a supported kernel: {e:?}"),
+        (Ok(()), Err(e)) => panic!("backend must build on a host the probe accepts: {e:?}"),
         (Err(_), Err(Error::Unsupported(_))) => {}
         (Err(_), Err(other)) => panic!(
             "backend construction must fail with Unsupported on an unsupported \

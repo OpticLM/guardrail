@@ -1561,8 +1561,9 @@ package SID and are not isolated from each other.
   child is never run unconstrained as a fallback.
 - Call `probeSupport()` to detect known incompatibilities up front. On Linux,
   it verifies Landlock ABI v2 enforcement (Linux 5.19+; required so write
-  grants honor cross-directory rename and link) on a disposable thread, but
-  the seccomp
+  grants honor cross-directory rename and link) on a disposable thread and
+  enters the user, mount and IPC namespaces every sandbox needs in a disposable
+  child, but the seccomp
   check only queries whether the kernel reports the filters' `Trap` and
   `Errno` actions.
   Ambient policy may still prevent filter installation, so a successful probe

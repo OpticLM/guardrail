@@ -277,10 +277,11 @@
 //! always fail with `EXDEV` — are rejected instead of silently narrowing the
 //! `WriteAllow` contract. Probe known
 //! incompatibilities up front with `LinuxBackend::probe_support()`. The
-//! Landlock probe verifies enforcement on a disposable thread. The seccomp
-//! probe only queries whether the kernel reports the filters' `Trap` and
-//! `Errno` actions; a successful probe does not prove that an ambient sandbox
-//! will permit installing the filters.
+//! Landlock probe verifies enforcement on a disposable thread, and the
+//! namespace probe enters the per-spawn namespaces in a disposable child. The
+//! seccomp probe only queries whether the kernel reports the filters' `Trap`
+//! and `Errno` actions; a successful probe does not prove that an ambient
+//! sandbox will permit installing the filters.
 
 #![cfg(target_os = "linux")]
 

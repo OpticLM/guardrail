@@ -21,18 +21,16 @@ impl LinuxBackend {
     ///
     /// Fails closed with [`Error::Unsupported`] when the running kernel cannot
     /// enforce Landlock ABI v2 (Linux 5.19+, required so write grants honor
-    /// cross-directory rename and link) or fails the seccomp
-    /// action-availability probe (see
-    /// [`Backend::probe_support`]); when `NetworkPolicy::OutboundOnly` is
-    /// requested and the kernel lacks Landlock network support (ABI v4,
-    /// Linux 6.7+; see the crate-level ABI table);
-    /// when the host forbids the unprivileged IPC/user/mount namespaces
-    /// required for every sandbox's IPC isolation (see the crate-level
-    /// namespace documentation).
+    /// cross-directory rename and link), fails the seccomp
+    /// action-availability probe, or forbids the unprivileged IPC/user/mount
+    /// namespaces required for every sandbox's IPC isolation (see
+    /// [`Backend::probe_support`] and the crate-level namespace
+    /// documentation); when `NetworkPolicy::OutboundOnly` is requested and the
+    /// kernel lacks Landlock network support (ABI v4, Linux 6.7+; see the
+    /// crate-level ABI table).
     pub fn new(config: SandboxConfig) -> Result<Self> {
         Self::probe_support()?;
         let fs_rules = fs::compile(&config.fs)?;
-        ns::probe_namespace_support()?;
         let ipc_policy = ipc::Policy::new(&config)?;
         let landlock_abi = ipc_policy.abi();
         net::handled_access(config.network, landlock_abi)?;
