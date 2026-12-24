@@ -4,7 +4,7 @@
 //! all persist beyond the process: profile names and restricting SIDs are
 //! derived deterministically from the namespace, ACEs are not stripped when a
 //! sandbox drops, and the manifest (see [`crate::manifest`]) lets the next run
-//! verify, diff, or rebuild instead of always re-propagating ACEs over the
+//! write only what changed instead of always re-propagating ACEs over the
 //! whole tree. [`cleanup_namespace`] retires everything explicitly.
 
 #![cfg(windows)]
@@ -19,8 +19,8 @@ use guardrail_core::{
 };
 use windows_sys::Win32::Security::SECURITY_CAPABILITIES;
 
-use crate::acl::{AclGuard, Principals};
-use crate::appcontainer::{AppContainerProfile, AppContainerSecurityCapabilities};
+use crate::acl::AclGuard;
+use crate::appcontainer::{AppContainerProfile, AppContainerSecurityCapabilities, Principals};
 use crate::manifest::{self, ActiveMarker};
 
 const DEFAULT_NAMESPACE: &str = "default";
@@ -34,16 +34,13 @@ pub(crate) struct CachedAppContainer {
     profile: AppContainerProfile,
 }
 
-unsafe impl Send for CachedAppContainer {}
-unsafe impl Sync for CachedAppContainer {}
-
 impl CachedAppContainer {
     pub(crate) fn restricting_sid(&self) -> windows_sys::Win32::Security::PSID {
-        self.profile.restricting_sid()
+        self.profile.principals().filesystem.as_psid()
     }
 
     pub(crate) fn reallow_sid(&self) -> windows_sys::Win32::Security::PSID {
-        self.profile.reallow_sid()
+        self.profile.principals().reallow.as_psid()
     }
 
     pub(crate) fn security_capabilities(
@@ -98,16 +95,10 @@ fn create_entry(namespace: &str, config: &SandboxConfig) -> Result<CachedAppCont
         .map_err(|err| Error::confinement("appcontainer-cache", err))?;
 
     let profile = AppContainerProfile::create(&profile_name(&sanitized), &sanitized)?;
-    let principals = Principals::new(
-        profile.sid(),
-        profile.restricting_sid(),
-        profile.reallow_sid(),
-    )
-    .map_err(|err| Error::confinement("acl", err))?;
     let acl = AclGuard::apply(
         &entries,
         previous.as_deref(),
-        &principals,
+        profile.principals(),
         config.windows_acl_verification,
     )?;
     manifest::store(&dir, &entries).map_err(|err| Error::confinement("acl-manifest", err))?;
@@ -144,18 +135,7 @@ pub fn cleanup_namespace(namespace: Option<&str>, manifest_dir: Option<&Path>) -
 
     let profile_name = profile_name(&sanitized);
     if let Some(rules) = manifest::load(&dir)? {
-        let (package, filesystem, reallow) =
-            crate::appcontainer::namespace_principals(&profile_name, &sanitized)?;
-        for rule in &rules {
-            for sid in [package.as_psid(), filesystem.as_psid(), reallow.as_psid()] {
-                match crate::acl::remove_acl_entries(&rule.path, sid) {
-                    Ok(()) => {}
-                    // The root may be long gone; nothing to strip.
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                    Err(err) => return Err(err),
-                }
-            }
-        }
+        crate::acl::remove(&rules, &Principals::derive(&profile_name, &sanitized)?)?;
     }
     crate::appcontainer::delete_profile(&profile_name)?;
     match std::fs::remove_dir_all(&dir) {

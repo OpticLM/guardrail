@@ -14,37 +14,53 @@ use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
 };
 use windows_sys::Win32::Security::{
-    AllocateAndInitializeSid, CopySid, CreateWellKnownSid, DeriveCapabilitySidsFromName, FreeSid,
-    GetLengthSid, PSID, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES, SID_IDENTIFIER_AUTHORITY,
-    WELL_KNOWN_SID_TYPE, WinCapabilityInternetClientServerSid, WinCapabilityInternetClientSid,
+    AllocateAndInitializeSid, DeriveCapabilitySidsFromName, FreeSid, PSID, SECURITY_CAPABILITIES,
+    SID_AND_ATTRIBUTES, SID_IDENTIFIER_AUTHORITY, WELL_KNOWN_SID_TYPE,
+    WinCapabilityInternetClientServerSid, WinCapabilityInternetClientSid,
 };
+
+use crate::handle::bool_result;
+use crate::sid::Sid;
 
 const SE_GROUP_ENABLED: u32 = 4;
 const ERROR_ALREADY_EXISTS: i32 = 183;
 
-pub(crate) struct AppContainerProfile {
-    sid: Sid,
-    restricting_sid: Sid,
-    reallow_sid: Sid,
+/// The SIDs that stand for a namespace's sandbox on the host. They are derived
+/// from the namespace alone, so every process using it gets the same ones — the
+/// precondition for cross-process ACE reuse.
+pub(crate) struct Principals {
+    /// The AppContainer's package SID, which allow rules grant.
+    pub(crate) package: Sid,
+    /// Restricting SID that deny rules deny.
+    pub(crate) filesystem: Sid,
+    /// Restricting SID whose explicit grants shadow inherited denies.
+    pub(crate) reallow: Sid,
 }
 
-unsafe impl Send for AppContainerProfile {}
-unsafe impl Sync for AppContainerProfile {}
+impl Principals {
+    /// Does not create the profile, so that cleanup can use it without
+    /// resurrecting registry state.
+    pub(crate) fn derive(profile_name: &str, namespace: &str) -> io::Result<Self> {
+        Ok(Self {
+            package: package_sid(&wide_null(OsStr::new(profile_name)))?,
+            filesystem: restricting_sid(4, namespace)?,
+            reallow: restricting_sid(5, namespace)?,
+        })
+    }
+
+    pub(crate) fn all(&self) -> [&Sid; 3] {
+        [&self.package, &self.filesystem, &self.reallow]
+    }
+}
+
+pub(crate) struct AppContainerProfile {
+    principals: Principals,
+}
 
 impl AppContainerProfile {
-    /// Create (or attach to) the persistent profile for `name`, with
-    /// restricting SIDs derived deterministically from `namespace` so every
-    /// process using the namespace produces the same principals — the
-    /// precondition for cross-process ACE reuse. The profile is never deleted
-    /// on drop; `cleanup_namespace` retires it explicitly.
+    /// Create (or attach to) the persistent profile for `name`. The profile is
+    /// never deleted on drop; `cleanup_namespace` retires it explicitly.
     pub(crate) fn create(name: &str, namespace: &str) -> Result<Self> {
-        // Two guardrail-owned restricted-token principals: the 4-sub-authority
-        // filesystem SID carries deny ACEs, the 5-sub-authority re-allow SID
-        // carries the explicit grants that shadow inherited denies.
-        let restricting_sid = Sid::deterministic_restricting(4, namespace)
-            .map_err(|err| Error::confinement("appcontainer", err))?;
-        let reallow_sid = Sid::deterministic_restricting(5, namespace)
-            .map_err(|err| Error::confinement("appcontainer", err))?;
         let name_wide = wide_null(OsStr::new(name));
         let display = wide_null(OsStr::new("guardrail sandbox"));
         let description = wide_null(OsStr::new("guardrail sandbox"));
@@ -71,33 +87,20 @@ impl AppContainerProfile {
             }
         }
 
-        let sid = Sid::derive_appcontainer(&name_wide)
+        let principals = Principals::derive(name, namespace)
             .map_err(|err| Error::confinement("appcontainer", err))?;
-
-        Ok(Self {
-            sid,
-            restricting_sid,
-            reallow_sid,
-        })
+        Ok(Self { principals })
     }
 
-    pub(crate) fn sid(&self) -> PSID {
-        self.sid.as_psid()
-    }
-
-    pub(crate) fn restricting_sid(&self) -> PSID {
-        self.restricting_sid.as_psid()
-    }
-
-    pub(crate) fn reallow_sid(&self) -> PSID {
-        self.reallow_sid.as_psid()
+    pub(crate) fn principals(&self) -> &Principals {
+        &self.principals
     }
 
     pub(crate) fn security_capabilities(
         &self,
         network: NetworkPolicy,
     ) -> Result<AppContainerSecurityCapabilities> {
-        AppContainerSecurityCapabilities::new(self.sid(), network)
+        AppContainerSecurityCapabilities::new(self.principals.package.as_psid(), network)
             .map_err(|err| Error::confinement("appcontainer", err))
     }
 }
@@ -116,181 +119,92 @@ pub(crate) fn delete_profile(name: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Re-derive a namespace's three principals without creating the profile —
-/// for cleanup, which must not resurrect registry state.
-pub(crate) fn namespace_principals(
-    profile_name: &str,
-    namespace: &str,
-) -> io::Result<(Sid, Sid, Sid)> {
-    let package = Sid::derive_appcontainer(&wide_null(OsStr::new(profile_name)))?;
-    let filesystem = Sid::deterministic_restricting(4, namespace)?;
-    let reallow = Sid::deterministic_restricting(5, namespace)?;
-    Ok((package, filesystem, reallow))
+fn package_sid(profile_name: &[u16]) -> io::Result<Sid> {
+    let mut raw = ptr::null_mut();
+    let hr = unsafe { DeriveAppContainerSidFromAppContainerName(profile_name.as_ptr(), &mut raw) };
+    if hr < 0 {
+        return Err(hresult_error(hr));
+    }
+    // SAFETY: the call succeeded, so `raw` is a valid SID to be freed here.
+    unsafe {
+        let sid = Sid::copied(raw);
+        FreeSid(raw);
+        sid
+    }
 }
 
-pub(crate) struct Sid {
-    storage: SidStorage,
+/// A SID under the null authority whose sub-authorities are derived
+/// deterministically from the namespace. Distinct sub-authority counts keep the
+/// guardrail-owned principals distinguishable from each other. Determinism is
+/// safe same-user: these SIDs only ever *restrict* the child, and any same-user
+/// process could mint them anyway.
+fn restricting_sid(sub_authority_count: u8, namespace: &str) -> io::Result<Sid> {
+    let mut sub_authorities = [0u32; 8];
+    for (index, sub_authority) in sub_authorities
+        .iter_mut()
+        .take(usize::from(sub_authority_count))
+        .enumerate()
+    {
+        let seed = format!("guardrail:{sub_authority_count}:{index}:{namespace}");
+        *sub_authority = crate::manifest::fnv1a64(seed.as_bytes()) as u32;
+    }
+
+    let authority = SID_IDENTIFIER_AUTHORITY { Value: [0; 6] };
+    let mut raw = ptr::null_mut();
+    let allocated = unsafe {
+        AllocateAndInitializeSid(
+            &authority,
+            sub_authority_count,
+            sub_authorities[0],
+            sub_authorities[1],
+            sub_authorities[2],
+            sub_authorities[3],
+            sub_authorities[4],
+            sub_authorities[5],
+            sub_authorities[6],
+            sub_authorities[7],
+            &mut raw,
+        )
+    };
+    bool_result(allocated)?;
+    // SAFETY: the call succeeded, so `raw` is a valid SID to be freed here.
+    unsafe {
+        let sid = Sid::copied(raw);
+        FreeSid(raw);
+        sid
+    }
 }
 
-enum SidStorage {
-    FreeSid(PSID),
-    Bytes(Vec<u8>),
-}
-
-impl Sid {
-    /// A SID under the null authority whose sub-authorities are derived
-    /// deterministically from the namespace, so every process using a
-    /// namespace mints identical principals — required for cross-process ACE
-    /// reuse. Distinct sub-authority counts keep the guardrail-owned
-    /// principals distinguishable from each other. Determinism is safe
-    /// same-user: these SIDs only ever *restrict* the child, and any same-user
-    /// process could mint them anyway.
-    pub(crate) fn deterministic_restricting(
-        sub_authority_count: u8,
-        namespace: &str,
-    ) -> io::Result<Self> {
-        let mut sub_authorities = [0u32; 8];
-        if usize::from(sub_authority_count) > sub_authorities.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "SID sub-authority count",
-            ));
-        }
-        for (index, sub_authority) in sub_authorities
-            .iter_mut()
-            .take(usize::from(sub_authority_count))
-            .enumerate()
-        {
-            let seed = format!("guardrail:{sub_authority_count}:{index}:{namespace}");
-            *sub_authority = crate::manifest::fnv1a64(seed.as_bytes()) as u32;
-        }
-
-        let authority = SID_IDENTIFIER_AUTHORITY { Value: [0; 6] };
-        let mut raw = ptr::null_mut();
-        let allocated = unsafe {
-            AllocateAndInitializeSid(
-                &authority,
-                sub_authority_count,
-                sub_authorities[0],
-                sub_authorities[1],
-                sub_authorities[2],
-                sub_authorities[3],
-                sub_authorities[4],
-                sub_authorities[5],
-                sub_authorities[6],
-                sub_authorities[7],
-                &mut raw,
-            )
-        };
-        if allocated == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self {
-            storage: SidStorage::FreeSid(raw),
-        })
-    }
-
-    fn derive_appcontainer(name: &[u16]) -> io::Result<Self> {
-        let mut raw = ptr::null_mut();
-        let hr = unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut raw) };
-        if hr < 0 {
-            return Err(hresult_error(hr));
-        }
-        Ok(Self {
-            storage: SidStorage::FreeSid(raw),
-        })
-    }
-
-    fn well_known(kind: WELL_KNOWN_SID_TYPE) -> io::Result<Self> {
-        let mut len = 0u32;
-        unsafe {
-            CreateWellKnownSid(kind, ptr::null_mut(), ptr::null_mut(), &mut len);
-        }
-        if len == 0 {
-            return Err(io::Error::last_os_error());
-        }
-
-        let mut storage = vec![0u8; len as usize];
-        let ok = unsafe {
-            CreateWellKnownSid(kind, ptr::null_mut(), storage.as_mut_ptr().cast(), &mut len)
-        };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-
-        Ok(Self {
-            storage: SidStorage::Bytes(storage),
-        })
-    }
-
-    fn named_capability(name: &str) -> io::Result<Self> {
-        let name_wide = wide_null(OsStr::new(name));
-        let mut group_sids: *mut PSID = ptr::null_mut();
-        let mut group_count = 0u32;
-        let mut capability_sids: *mut PSID = ptr::null_mut();
-        let mut capability_count = 0u32;
-        let derived = unsafe {
-            DeriveCapabilitySidsFromName(
-                name_wide.as_ptr(),
-                &mut group_sids,
-                &mut group_count,
-                &mut capability_sids,
-                &mut capability_count,
-            )
-        };
-        if derived == 0 {
-            let err = io::Error::last_os_error();
-            free_local_sid_array(group_sids, group_count);
-            free_local_sid_array(capability_sids, capability_count);
-            return Err(err);
-        }
-
-        let result = if capability_count == 1 && !capability_sids.is_null() {
-            let raw = unsafe { *capability_sids };
-            let len = unsafe { GetLengthSid(raw) };
-            if len == 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                let mut storage = vec![0u8; len as usize];
-                let copied = unsafe { CopySid(len, storage.as_mut_ptr().cast(), raw) };
-                if copied == 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(Self {
-                        storage: SidStorage::Bytes(storage),
-                    })
-                }
-            }
+fn named_capability_sid(name: &str) -> io::Result<Sid> {
+    let name_wide = wide_null(OsStr::new(name));
+    let mut group_sids: *mut PSID = ptr::null_mut();
+    let mut group_count = 0u32;
+    let mut capability_sids: *mut PSID = ptr::null_mut();
+    let mut capability_count = 0u32;
+    let derived = unsafe {
+        DeriveCapabilitySidsFromName(
+            name_wide.as_ptr(),
+            &mut group_sids,
+            &mut group_count,
+            &mut capability_sids,
+            &mut capability_count,
+        )
+    };
+    let result = bool_result(derived).and_then(|()| {
+        if capability_count == 1 && !capability_sids.is_null() {
+            // SAFETY: the call reports one valid SID.
+            unsafe { Sid::copied(*capability_sids) }
         } else {
             Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("capability {name} produced {capability_count} SIDs"),
             ))
-        };
-
-        free_local_sid_array(group_sids, group_count);
-        free_local_sid_array(capability_sids, capability_count);
-        result
-    }
-
-    pub(crate) fn as_psid(&self) -> PSID {
-        match &self.storage {
-            SidStorage::FreeSid(raw) => *raw,
-            SidStorage::Bytes(storage) => storage.as_ptr().cast::<core::ffi::c_void>() as PSID,
         }
-    }
-}
+    });
 
-impl Drop for Sid {
-    fn drop(&mut self) {
-        if let SidStorage::FreeSid(raw) = &self.storage
-            && !raw.is_null()
-        {
-            unsafe {
-                FreeSid(*raw);
-            }
-        }
-    }
+    free_local_sid_array(group_sids, group_count);
+    free_local_sid_array(capability_sids, capability_count);
+    result
 }
 
 fn free_local_sid_array(sids: *mut PSID, count: u32) {
@@ -356,7 +270,7 @@ impl CapabilitySet {
     }
 
     fn push_named(&mut self, name: &str) -> io::Result<()> {
-        self.push_sid(Sid::named_capability(name)?)
+        self.push_sid(named_capability_sid(name)?)
     }
 
     fn push_sid(&mut self, sid: Sid) -> io::Result<()> {
