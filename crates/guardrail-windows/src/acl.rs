@@ -669,19 +669,14 @@ fn with_rule_path(rule: &FsAccess, path: PathBuf) -> FsAccess {
 }
 
 fn validate_no_reparse_components(path: &Path) -> io::Result<()> {
-    let mut current = PathBuf::new();
-    for component in std::path::absolute(path)?.components() {
-        current.push(component);
-        if !current.is_absolute() {
-            continue;
-        }
-        let metadata = std::fs::symlink_metadata(&current)?;
+    for ancestor in std::path::absolute(path)?.ancestors() {
+        let metadata = std::fs::symlink_metadata(ancestor)?;
         if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
                     "Windows filesystem deny path crosses a reparse point: {}",
-                    current.display()
+                    ancestor.display()
                 ),
             ));
         }
@@ -934,6 +929,16 @@ mod tests {
                 effect: RuleEffect::Allow,
             }]
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_deny_rule_takes_a_canonical_path() {
+        let root = std::fs::canonicalize(temp_dir("canonical")).unwrap();
+
+        let entries = compile_entries(&[FsAccess::ReadDeny(root.clone())]).unwrap();
+
+        assert_eq!(entries[0].path, root);
         let _ = std::fs::remove_dir_all(root);
     }
 
