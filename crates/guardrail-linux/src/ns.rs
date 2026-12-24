@@ -132,7 +132,8 @@ pub(crate) enum MaskOp {
     Attach { slot: usize, path: CString },
     /// Clone the target subtree and re-attach it over itself with rights
     /// stripped via mount attributes (`MOUNT_ATTR_RDONLY` /
-    /// `MOUNT_ATTR_NOEXEC`).
+    /// `MOUNT_ATTR_NOEXEC`). Stripping none still makes the target a mount
+    /// point, which cannot be renamed.
     Restrict {
         target: Target,
         attr_set: u64,
@@ -574,7 +575,8 @@ pub(crate) fn probe_namespace_support() -> Result<()> {
          unprivileged user \
          namespaces (Debian: sysctl kernel.unprivileged_userns_clone=1; \
          Ubuntu 24.04+: sysctl kernel.apparmor_restrict_unprivileged_userns=0; \
-         also check user.max_user_namespaces)"
+         also check user.max_user_namespaces), and check that /dev/mqueue and \
+         /dev/shm exist"
     )))
 }
 

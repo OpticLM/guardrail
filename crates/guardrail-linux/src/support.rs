@@ -1,7 +1,8 @@
 //! Kernel capability probes backing [`Backend::probe_support`].
 //!
-//! Landlock enforcement is verified on a disposable thread, leaving the
-//! caller unrestricted. The seccomp probe is deliberately narrower:
+//! Landlock enforcement is verified on a disposable thread and the per-spawn
+//! namespaces in a disposable child, leaving the caller unrestricted. The
+//! seccomp probe is deliberately narrower:
 //! `SECCOMP_GET_ACTION_AVAIL` reports whether the kernel knows the filters'
 //! `Trap` and `Errno` actions, but does not prove that an ambient policy will
 //! permit installing the filters.
@@ -14,11 +15,13 @@ use landlock::{
 
 use guardrail_core::{Error, Result};
 
+use crate::ns;
+
 /// Probe the required Linux features without changing the calling thread.
 pub(crate) fn probe_required_features() -> Result<()> {
     probe_landlock_enforcement()?;
     probe_seccomp_action_availability()?;
-    Ok(())
+    ns::probe_namespace_support()
 }
 
 /// Verify that Landlock can enforce the same ABI v2 access rights

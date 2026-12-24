@@ -54,32 +54,27 @@
 //! resolves that name to the decoy and confines it, leaving the real data
 //! beside it under the surrounding allow rule. Persisting inode identity
 //! across runs would trade that for spurious refusals on every legitimate
-//! `git checkout` or editor rewrite, so the policy *shape* is rejected instead.
+//! `git checkout` or editor rewrite, so the sandbox is kept from renaming those
+//! directories instead.
 //!
-//! A path is durable when neither it nor any directory above it can be renamed
-//! by the sandbox — which holds when each is either a mount this policy
-//! installs (renaming a mount point fails with `EBUSY`) or sits where the
-//! policy grants no write on its parent. In practice:
+//! Renaming a mount point fails with `EBUSY`. Every directory the sandbox could
+//! rename on the way to a policy path, that no mask covers already, is
+//! therefore bound over itself with every right it had:
 //!
 //! ```text
-//! WriteAllow(project), WriteDeny(project/.git)      accepted
+//! WriteAllow(project), WriteDeny(project/.git)      nothing to hold
 //!     moving `project` needs rights above the grant root, never granted
 //!
-//! WriteAllow(w), WriteDeny(w/vault/locked)          Unsupported
-//!     `w/vault` is writable, so it can be moved aside and faked
+//! WriteAllow(w), WriteDeny(w/vault/locked)          holds `w/vault`
+//!     `w/vault` stays writable, but cannot be moved aside and faked
 //!
-//! WriteAllow(w), WriteDeny(w/vault),
-//!                WriteDeny(w/vault/locked)          accepted
-//!     `w/vault` is masked, so it is a mount point and cannot be renamed
-//!
-//! ReadAllow(w/sub), WriteAllow(w)                   Unsupported
-//!     `w/sub` itself is movable; a later run would grant over the decoy
+//! ReadAllow(w/sub), WriteAllow(w)                   holds `w/sub`
+//!     a later run would otherwise grant over the decoy
 //! ```
 //!
-//! Read-only policies are never affected: without a write grant the sandbox
-//! cannot rename anything. This limit is specific to the Linux backend's
-//! mount-and-Landlock encoding, like the read-deny-with-write-allow refusal
-//! above.
+//! Like any mount boundary, a held directory cannot be renamed or removed, and
+//! renaming or hard-linking across it fails with `EXDEV`. Read-only policies
+//! hold nothing: without a write grant the sandbox cannot rename anything.
 //!
 //! # Per-spawn IPC isolation
 //!
@@ -282,10 +277,11 @@
 //! always fail with `EXDEV` — are rejected instead of silently narrowing the
 //! `WriteAllow` contract. Probe known
 //! incompatibilities up front with `LinuxBackend::probe_support()`. The
-//! Landlock probe verifies enforcement on a disposable thread. The seccomp
-//! probe only queries whether the kernel reports the filters' `Trap` and
-//! `Errno` actions; a successful probe does not prove that an ambient sandbox
-//! will permit installing the filters.
+//! Landlock probe verifies enforcement on a disposable thread, and the
+//! namespace probe enters the per-spawn namespaces in a disposable child. The
+//! seccomp probe only queries whether the kernel reports the filters' `Trap`
+//! and `Errno` actions; a successful probe does not prove that an ambient
+//! sandbox will permit installing the filters.
 
 #![cfg(target_os = "linux")]
 
