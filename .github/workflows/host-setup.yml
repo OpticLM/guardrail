@@ -2,9 +2,6 @@ name: Build Windows Host Setup
 
 'on':
   workflow_dispatch: null
-  push:
-    branches:
-      - claude/project-thread-4q59u7
 
 permissions:
   contents: read
@@ -39,21 +36,6 @@ jobs:
       - name: Name the binary after its architecture
         # Files of one GitHub release need distinct names.
         run: cp "target/${{ matrix.target }}/release/guardrail-host-setup.exe" "$BINARY"
-      - name: Try it
-        shell: pwsh
-        run: |
-          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
-          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
-          & $dumpbin /nologo /dependents /headers $env:BINARY | Select-String 'machine|\.dll'
-          Get-FileHash $env:BINARY | Format-List
-          if ('${{ matrix.arch }}' -eq 'x64') {
-            & ".\$env:BINARY" --check; "check before: $LASTEXITCODE"
-            & ".\$env:BINARY" --register; "register: $LASTEXITCODE"
-            & ".\$env:BINARY" --check; "check after: $LASTEXITCODE"
-            schtasks /Query /TN guardrail-host-setup /V /FO LIST | Select-String 'Task To Run|Run As|Schedule Type'
-            & ".\$env:BINARY" --unregister; "unregister: $LASTEXITCODE"
-          }
-          exit 0
       - name: Upload
         uses: actions/upload-artifact@v7
         with:
