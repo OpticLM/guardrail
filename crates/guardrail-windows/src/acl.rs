@@ -1,147 +1,77 @@
-//! Persistent filesystem ACL application for the sandbox principals.
+//! The ACEs of a filesystem policy, and keeping the host in line with them.
 //!
 //! ACEs are durable host state, deliberately **not** removed when a sandbox is
 //! dropped: an app restart with an unchanged policy must not re-propagate
 //! inheritable ACEs over a large tree. The per-namespace manifest
-//! ([`crate::manifest`]) records what was last applied; on the next run the
-//! policy is either verified in place (unchanged), applied as a set-diff of
-//! canonical ACE operations (changed), or rebuilt from scratch (manifest
-//! missing/corrupt, or on-disk state at a touched root no longer matching —
-//! "self-heal"). [`crate::cache::cleanup_namespace`] removes everything when a
-//! namespace is retired.
+//! ([`crate::manifest`]) records what was last applied.
+//!
+//! A policy is first reduced, in memory, to the ACEs each of its roots ought to
+//! have. Every root whose manifest or whose DACL says otherwise is then written
+//! once, whether the policy is new, changed, or found damaged; the others are
+//! left alone. [`remove`] is the same with a policy that has no roots.
 
 #![cfg(windows)]
 
-use std::collections::BTreeSet;
-use std::ffi::OsStr;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::mem::size_of;
-use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::ptr;
-use std::slice;
-use std::sync::{Mutex, OnceLock};
 
 pub(crate) use guardrail_core::FsRight;
 use guardrail_core::{Error, FsAccess, Result, WindowsAclVerification, explain as core_explain};
-use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HLOCAL, LocalFree};
-use windows_sys::Win32::Security::Authorization::{
-    ACCESS_MODE, DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW,
-    SE_FILE_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN,
-    TRUSTEE_W,
-};
-use windows_sys::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, AddAce, CONTAINER_INHERIT_ACE, CopySid,
-    DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetLengthSid, GetSecurityDescriptorControl,
-    INHERITED_ACE, InitializeAcl, OBJECT_INHERIT_ACE, PSID, SE_DACL_PROTECTED,
-};
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_REPARSE_POINT, FILE_EXECUTE, FILE_GENERIC_EXECUTE,
     FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_READ_EA,
     FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
 };
-use windows_sys::core::PWSTR;
 
-static ACL_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
-const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+use crate::appcontainer::Principals;
+use crate::dacl::{self, Ace, Dacl, Reach};
 
-/// The sandbox principals' SIDs, in application order.
-pub(crate) struct Principals {
-    pub(crate) package_sid: Vec<u8>,
-    pub(crate) filesystem_sid: Vec<u8>,
-    pub(crate) reallow_sid: Vec<u8>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Principal {
-    Package,
-    Filesystem,
-    Reallow,
-}
-
-impl Principals {
-    pub(crate) fn new(
-        package_sid: PSID,
-        filesystem_sid: PSID,
-        reallow_sid: PSID,
-    ) -> io::Result<Self> {
-        Ok(Self {
-            package_sid: copy_sid(package_sid)?,
-            filesystem_sid: copy_sid(filesystem_sid)?,
-            reallow_sid: copy_sid(reallow_sid)?,
-        })
-    }
-
-    fn sid(&self, principal: Principal) -> PSID {
-        match principal {
-            Principal::Package => self.package_sid.as_ptr().cast_mut().cast(),
-            Principal::Filesystem => self.filesystem_sid.as_ptr().cast_mut().cast(),
-            Principal::Reallow => self.reallow_sid.as_ptr().cast_mut().cast(),
-        }
-    }
-
-    fn principal_of(&self, sid: PSID) -> Option<Principal> {
-        for principal in [
-            Principal::Package,
-            Principal::Filesystem,
-            Principal::Reallow,
-        ] {
-            if unsafe { EqualSid(self.sid(principal), sid) } != 0 {
-                return Some(principal);
-            }
-        }
-        None
-    }
-}
-
-/// One explicit guardrail ACE on one root: the unit of diffing.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct Op {
-    path: PathBuf,
-    principal: Principal,
-    deny: bool,
-    mask: u32,
-}
-
-/// Compile the canonical operation set for a rule list. Allow rules grant the
-/// package SID; deny rules deny the filesystem SID; an allow beneath a
-/// same-right deny ancestor additionally grants the denied bits to the
-/// re-allow SID — explicit ACEs precede inherited ACEs in canonical DACL
-/// order, so that grant is consumed before the ancestor's inherited deny can
-/// veto.
-fn ops(entries: &[Rule]) -> BTreeSet<Op> {
-    let mut set = BTreeSet::new();
+/// The ACEs a policy asks of each of its roots. Allow rules grant the package
+/// SID; deny rules deny the filesystem SID; an allow beneath a same-right deny
+/// ancestor additionally grants the denied bits to the re-allow SID — explicit
+/// ACEs precede inherited ACEs in canonical DACL order, so that grant is
+/// consumed before the ancestor's inherited deny can veto.
+fn aces_by_root<'a>(entries: &'a [Rule], principals: &Principals) -> BTreeMap<&'a Path, Vec<Ace>> {
+    let mut roots: BTreeMap<&Path, Vec<Ace>> = BTreeMap::new();
     for entry in entries {
+        let aces = roots.entry(&entry.path).or_default();
         match entry.effect {
             RuleEffect::Allow => {
-                set.insert(Op {
-                    path: entry.path.clone(),
-                    principal: Principal::Package,
-                    deny: false,
-                    mask: allow_mask(entry.right),
-                });
+                aces.push(Ace::allow(
+                    principals.package.clone(),
+                    allow_mask(entry.right),
+                ));
                 if shadowed_by_deny(entries, entry) {
-                    set.insert(Op {
-                        path: entry.path.clone(),
-                        principal: Principal::Reallow,
-                        deny: false,
-                        mask: deny_mask(entry.right),
-                    });
+                    aces.push(Ace::allow(
+                        principals.reallow.clone(),
+                        deny_mask(entry.right),
+                    ));
                 }
             }
-            RuleEffect::Deny => {
-                set.insert(Op {
-                    path: entry.path.clone(),
-                    principal: Principal::Filesystem,
-                    deny: true,
-                    mask: deny_mask(entry.right),
-                });
-            }
+            RuleEffect::Deny => aces.push(Ace::deny(
+                principals.filesystem.clone(),
+                deny_mask(entry.right),
+            )),
         }
     }
-    set
+    roots
+        .into_iter()
+        .map(|(root, aces)| (root, merged(aces)))
+        .collect()
+}
+
+/// One ACE per SID and effect, which is how Windows stores them too.
+fn merged(aces: Vec<Ace>) -> Vec<Ace> {
+    let mut masks = BTreeMap::new();
+    for Ace { sid, deny, mask } in aces {
+        *masks.entry((sid, deny)).or_default() |= mask;
+    }
+    masks
+        .into_iter()
+        .map(|((sid, deny), mask)| Ace { sid, deny, mask })
+        .collect()
 }
 
 /// Canonicalize every declared rule while preserving declaration order and
@@ -169,16 +99,16 @@ pub(crate) fn canonical_rules_from_policy(fs: &[FsAccess]) -> io::Result<Vec<Rul
 pub(crate) struct AclGuard(());
 
 impl AclGuard {
-    /// Bring on-disk ACL state in line with `entries`, using `previous` (the
-    /// loaded manifest) to decide between verify, set-diff, and full rebuild.
-    /// Returns the guard; the caller persists the manifest afterwards.
+    /// Bring on-disk ACL state in line with `entries`. `previous` is the loaded
+    /// manifest. Returns the guard; the caller persists the manifest
+    /// afterwards.
     pub(crate) fn apply(
         entries: &[Rule],
         previous: Option<&[Rule]>,
         principals: &Principals,
         verification: WindowsAclVerification,
     ) -> Result<Self> {
-        Self::apply_inner(entries, previous, principals, verification)
+        reconcile(entries, previous, principals, verification)
             .map_err(|err| Error::confinement("acl", err))?;
 
         // Tools stat or traverse every ancestor of their working directory
@@ -189,365 +119,108 @@ impl AclGuard {
         // need the elevated `guardrail-host-setup` run and are skipped here.
         // The grants target a Windows-defined group SID, are idempotent, and
         // are deliberately never removed.
-        for entry in entries {
-            if entry.effect != RuleEffect::Allow {
-                continue;
-            }
-            for ancestor in entry.path.ancestors().skip(1) {
-                let _ = crate::host::grant_traverse(ancestor);
-            }
+        let ancestors: BTreeSet<&Path> = entries
+            .iter()
+            .filter(|entry| entry.effect == RuleEffect::Allow)
+            .flat_map(|entry| entry.path.ancestors().skip(1))
+            .collect();
+        for ancestor in ancestors {
+            let _ = crate::host::grant_traverse(ancestor);
         }
 
         Ok(Self(()))
     }
-
-    fn apply_inner(
-        entries: &[Rule],
-        previous: Option<&[Rule]>,
-        principals: &Principals,
-        verification: WindowsAclVerification,
-    ) -> io::Result<()> {
-        let new_ops = ops(entries);
-        let Some(previous) = previous else {
-            return rebuild(&[], entries, &new_ops, principals);
-        };
-
-        if previous == entries {
-            return if verified(entries, &new_ops, principals, verification)? {
-                Ok(())
-            } else {
-                // Self-heal: a rule root was replaced (checkout, atomic save)
-                // and shed its ACEs. Rebuild the namespace from scratch.
-                rebuild(previous, entries, &new_ops, principals)
-            };
-        }
-
-        let old_ops = ops(previous);
-        let removed: Vec<&Op> = old_ops.difference(&new_ops).collect();
-        let added: Vec<&Op> = new_ops.difference(&old_ops).collect();
-
-        // Consistency gate: every touched root must still carry exactly the
-        // guardrail ACEs the manifest says it does; otherwise the recorded
-        // state is stale and the whole namespace is rebuilt.
-        let touched: BTreeSet<&Path> = removed
-            .iter()
-            .chain(added.iter())
-            .map(|op| op.path.as_path())
-            .collect();
-        for path in touched {
-            let expected: BTreeSet<Op> = old_ops
-                .iter()
-                .filter(|op| op.path == path)
-                .cloned()
-                .collect();
-            if read_guardrail_ops(path, principals)? != Some(expected) {
-                return rebuild(previous, entries, &new_ops, principals);
-            }
-        }
-
-        for entry in entries {
-            if entry.effect == RuleEffect::Deny
-                && added.iter().any(|op| op.path == entry.path && op.deny)
-            {
-                validate_deny_tree(&entry.path)?;
-            }
-        }
-        for op in removed {
-            remove_acl_entry(&op.path, principals.sid(op.principal), op.deny, op.mask)?;
-        }
-        for op in added {
-            apply_op(op, principals)?;
-        }
-        Ok(())
-    }
 }
 
-/// Full application: strip every guardrail ACE at the old roots, then apply
-/// every new operation.
-fn rebuild(
-    previous: &[Rule],
+/// Take every ACE of the policy recorded as `previous` off the host.
+pub(crate) fn remove(previous: &[Rule], principals: &Principals) -> io::Result<()> {
+    reconcile(
+        &[],
+        Some(previous),
+        principals,
+        WindowsAclVerification::None,
+    )
+}
+
+fn reconcile(
     entries: &[Rule],
-    new_ops: &BTreeSet<Op>,
+    previous: Option<&[Rule]>,
     principals: &Principals,
+    verification: WindowsAclVerification,
 ) -> io::Result<()> {
-    let old_roots: BTreeSet<&Path> = previous.iter().map(|rule| rule.path.as_path()).collect();
-    for path in old_roots {
-        for principal in [
-            Principal::Package,
-            Principal::Filesystem,
-            Principal::Reallow,
-        ] {
-            match remove_acl_entries(path, principals.sid(principal)) {
-                Ok(()) => {}
-                // The root may have been deleted since; nothing to strip.
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err),
-            }
+    let wanted = aces_by_root(entries, principals);
+    let recorded = aces_by_root(previous.unwrap_or_default(), principals);
+    if previous == Some(entries) && verified(&wanted, principals, verification)? {
+        return Ok(());
+    }
+
+    let mut outdated = Vec::new();
+    let roots: BTreeSet<&Path> = recorded.keys().chain(wanted.keys()).copied().collect();
+    for root in roots {
+        // None at all for a root that left the policy.
+        let aces = wanted.get(root).map_or(&[][..], Vec::as_slice);
+        // An interrupted write can leave a root right and its descendants
+        // wrong. Only the manifest, stored after everything is written, vouches
+        // for the descendants.
+        let vouched = recorded.get(root).is_some_and(|recorded| recorded == aces);
+        if !vouched || !holds(root, aces, principals)? {
+            outdated.push((root, aces));
         }
     }
-    for entry in entries {
-        if entry.effect == RuleEffect::Deny {
-            validate_deny_tree(&entry.path)?;
+
+    for (root, aces) in &outdated {
+        if aces.iter().any(|ace| ace.deny) {
+            validate_deny_tree(root)?;
         }
     }
-    for op in new_ops {
-        apply_op(op, principals)?;
+    let every_right: Vec<Ace> = principals
+        .all()
+        .into_iter()
+        .flat_map(|sid| {
+            [
+                Ace::allow(sid.clone(), u32::MAX),
+                Ace::deny(sid.clone(), u32::MAX),
+            ]
+        })
+        .collect();
+    for (root, aces) in outdated {
+        match dacl::revise(root, Reach::Subtree, &every_right, aces) {
+            // A root that left the policy may have left the disk too.
+            Err(err) if aces.is_empty() && err.kind() == io::ErrorKind::NotFound => {}
+            written => written?,
+        }
     }
     Ok(())
 }
 
-fn apply_op(op: &Op, principals: &Principals) -> io::Result<()> {
-    let mode = if op.deny { DENY_ACCESS } else { GRANT_ACCESS };
-    add_acl_entry(&op.path, principals.sid(op.principal), mode, op.mask)
-}
-
-/// Whether the roots selected by `verification` still carry exactly the
-/// expected guardrail ACEs.
+/// Whether the roots that `verification` selects hold their ACEs.
 fn verified(
-    entries: &[Rule],
-    expected_ops: &BTreeSet<Op>,
+    wanted: &BTreeMap<&Path, Vec<Ace>>,
     principals: &Principals,
     verification: WindowsAclVerification,
 ) -> io::Result<bool> {
-    let roots: BTreeSet<&Path> = entries
-        .iter()
-        .filter(|entry| match verification {
+    for (root, aces) in wanted {
+        let selected = match verification {
             WindowsAclVerification::None => false,
-            WindowsAclVerification::DenyRoots => entry.effect == RuleEffect::Deny,
+            WindowsAclVerification::DenyRoots => aces.iter().any(|ace| ace.deny),
             WindowsAclVerification::AllRoots => true,
-        })
-        .map(|entry| entry.path.as_path())
-        .collect();
-    for path in roots {
-        let expected: BTreeSet<Op> = expected_ops
-            .iter()
-            .filter(|op| op.path == path)
-            .cloned()
-            .collect();
-        if read_guardrail_ops(path, principals)? != Some(expected) {
+        };
+        if selected && !holds(root, aces, principals)? {
             return Ok(false);
         }
     }
     Ok(true)
 }
 
-/// The explicit guardrail-principal ACEs currently present on `path`, or
-/// `None` when the path no longer exists.
-fn read_guardrail_ops(path: &Path, principals: &Principals) -> io::Result<Option<BTreeSet<Op>>> {
-    let dacl = match Dacl::read(path) {
-        Ok(dacl) => dacl,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err),
+/// Whether `aces` are all that `root` itself has for the sandbox principals.
+fn holds(root: &Path, aces: &[Ace], principals: &Principals) -> io::Result<bool> {
+    let dacl = match Dacl::read(root) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        dacl => dacl?,
     };
-    if dacl.acl.is_null() {
-        return Ok(Some(BTreeSet::new()));
-    }
-    let acl = unsafe { &*dacl.acl };
-    let mut set = BTreeSet::new();
-    for index in 0..u32::from(acl.AceCount) {
-        let mut ace = ptr::null_mut();
-        win32_bool(unsafe { GetAce(dacl.acl, index, &mut ace) })?;
-        let header = unsafe { &*ace.cast::<ACE_HEADER>() };
-        if u32::from(header.AceFlags) & INHERITED_ACE != 0
-            || (header.AceType != ACCESS_ALLOWED_ACE_TYPE
-                && header.AceType != ACCESS_DENIED_ACE_TYPE)
-        {
-            continue;
-        }
-        // ACCESS_DENIED_ACE has the same layout as ACCESS_ALLOWED_ACE.
-        let allowed = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
-        let ace_sid: PSID = unsafe {
-            ptr::addr_of!((*ace.cast::<ACCESS_ALLOWED_ACE>()).SidStart)
-                .cast_mut()
-                .cast()
-        };
-        if let Some(principal) = principals.principal_of(ace_sid) {
-            set.insert(Op {
-                path: path.to_path_buf(),
-                principal,
-                deny: header.AceType == ACCESS_DENIED_ACE_TYPE,
-                mask: allowed.Mask,
-            });
-        }
-    }
-    Ok(Some(set))
-}
-
-fn add_acl_entry(path: &Path, sid: PSID, mode: ACCESS_MODE, rights: u32) -> io::Result<()> {
-    let lock = ACL_LOCK.get_or_init(|| Mutex::new(()));
-    let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
-    add_acl_entry_locked(path, sid, mode, rights)
-}
-
-fn add_acl_entry_locked(path: &Path, sid: PSID, mode: ACCESS_MODE, rights: u32) -> io::Result<()> {
-    let current = Dacl::read(path)?;
-    if current.acl.is_null() {
-        return Err(io::Error::other(format!(
-            "cannot safely modify the null DACL on {}",
-            path.display()
-        )));
-    }
-
-    let explicit = explicit_access(sid, mode, rights);
-    let mut new_acl = ptr::null_mut();
-    let status = unsafe { SetEntriesInAclW(1, &explicit, current.acl, &mut new_acl) };
-    win32_status(status)?;
-    let new_acl = LocalAcl(new_acl);
-    set_dacl(path, new_acl.0)
-}
-
-/// Remove the single explicit ACE matching `(sid, deny, mask)` from `path`.
-fn remove_acl_entry(path: &Path, sid: PSID, deny: bool, mask: u32) -> io::Result<()> {
-    let expected_type = if deny {
-        ACCESS_DENIED_ACE_TYPE
-    } else {
-        ACCESS_ALLOWED_ACE_TYPE
-    };
-    remove_matching_aces(path, |ace| {
-        let header = unsafe { &*ace.cast::<ACE_HEADER>() };
-        header.AceType == expected_type
-            && unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() }.Mask == mask
-            && explicit_standard_ace_matches_sid(ace, sid)
-    })
-}
-
-/// Remove every explicit ACE for `sid` from `path` (namespace cleanup and
-/// rebuild).
-pub(crate) fn remove_acl_entries(path: &Path, sid: PSID) -> io::Result<()> {
-    remove_matching_aces(path, |ace| explicit_standard_ace_matches_sid(ace, sid))
-}
-
-fn remove_matching_aces(
-    path: &Path,
-    matches: impl Fn(*mut core::ffi::c_void) -> bool,
-) -> io::Result<()> {
-    let lock = ACL_LOCK.get_or_init(|| Mutex::new(()));
-    let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
-    let current = Dacl::read(path)?;
-    if current.acl.is_null() {
-        return Err(io::Error::other(format!(
-            "cannot safely modify the null DACL on {}",
-            path.display()
-        )));
-    }
-    let acl = acl_without_matching(current.acl, &matches)?;
-    set_dacl(path, acl.as_ptr().cast_mut().cast())
-}
-
-fn set_dacl(path: &Path, dacl: *mut ACL) -> io::Result<()> {
-    let path_wide = wide_null(path.as_os_str());
-    // SetNamedSecurityInfoW automatically propagates inheritable ACE changes
-    // to existing children. Future children inherit the same ACE normally.
-    let status = unsafe {
-        SetNamedSecurityInfoW(
-            path_wide.as_ptr(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            dacl,
-            ptr::null_mut(),
-        )
-    };
-    win32_status(status)
-}
-
-fn acl_without_matching(
-    dacl: *mut ACL,
-    matches: &impl Fn(*mut core::ffi::c_void) -> bool,
-) -> io::Result<Vec<u32>> {
-    // Removal only touches guardrail-owned explicit ACEs, so every unrelated
-    // ACE is carried over byte-for-byte unchanged.
-    let dacl = unsafe { &*dacl };
-    let revision = u32::from(dacl.AclRevision);
-    let words = (dacl.AclSize as usize).div_ceil(size_of::<u32>());
-    let mut storage = vec![0u32; words];
-    let storage_bytes = storage.len() * size_of::<u32>();
-    let initialized =
-        unsafe { InitializeAcl(storage.as_mut_ptr().cast(), storage_bytes as u32, revision) };
-    win32_bool(initialized)?;
-
-    for index in 0..u32::from(dacl.AceCount) {
-        let mut ace = ptr::null_mut();
-        let got = unsafe { GetAce(ptr::from_ref(dacl).cast_mut(), index, &mut ace) };
-        win32_bool(got)?;
-        if matches(ace) {
-            continue;
-        }
-
-        let header = unsafe { &*ace.cast::<ACE_HEADER>() };
-        let bytes = unsafe { slice::from_raw_parts(ace.cast::<u8>(), header.AceSize as usize) };
-        let added = unsafe {
-            AddAce(
-                storage.as_mut_ptr().cast(),
-                revision,
-                u32::MAX,
-                bytes.as_ptr().cast(),
-                bytes.len() as u32,
-            )
-        };
-        win32_bool(added)?;
-    }
-    Ok(storage)
-}
-
-fn explicit_standard_ace_matches_sid(ace: *mut core::ffi::c_void, sid: PSID) -> bool {
-    let header = unsafe { &*ace.cast::<ACE_HEADER>() };
-    if u32::from(header.AceFlags) & INHERITED_ACE != 0
-        || (header.AceType != ACCESS_ALLOWED_ACE_TYPE && header.AceType != ACCESS_DENIED_ACE_TYPE)
-    {
-        return false;
-    }
-
-    let ace = ace.cast::<ACCESS_ALLOWED_ACE>();
-    let ace_sid = unsafe { ptr::addr_of!((*ace).SidStart).cast_mut().cast() };
-    unsafe { EqualSid(ace_sid, sid) != 0 }
-}
-
-struct Dacl {
-    acl: *mut ACL,
-    descriptor: windows_sys::Win32::Security::PSECURITY_DESCRIPTOR,
-}
-
-impl Dacl {
-    fn read(path: &Path) -> io::Result<Self> {
-        let path_wide = wide_null(path.as_os_str());
-        let mut acl = ptr::null_mut();
-        let mut descriptor = ptr::null_mut();
-        let status = unsafe {
-            GetNamedSecurityInfoW(
-                path_wide.as_ptr(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                &mut acl,
-                ptr::null_mut(),
-                &mut descriptor,
-            )
-        };
-        win32_status(status)?;
-        Ok(Self { acl, descriptor })
-    }
-
-    fn is_protected(&self) -> io::Result<bool> {
-        let mut control = 0u16;
-        let mut revision = 0u32;
-        let ok =
-            unsafe { GetSecurityDescriptorControl(self.descriptor, &mut control, &mut revision) };
-        win32_bool(ok)?;
-        Ok(control & SE_DACL_PROTECTED != 0)
-    }
-}
-
-impl Drop for Dacl {
-    fn drop(&mut self) {
-        if !self.descriptor.is_null() {
-            unsafe {
-                LocalFree(self.descriptor.cast::<core::ffi::c_void>() as HLOCAL);
-            }
-        }
-    }
+    let mut present = dacl.explicit()?;
+    present.retain(|ace| principals.all().contains(&&ace.sid));
+    Ok(merged(present) == aces)
 }
 
 fn validate_deny_tree(root: &Path) -> io::Result<()> {
@@ -565,7 +238,7 @@ fn validate_deny_tree(root: &Path) -> io::Result<()> {
         }
 
         let dacl = Dacl::read(&path)?;
-        if dacl.acl.is_null() {
+        if dacl.is_null() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
@@ -591,18 +264,6 @@ fn validate_deny_tree(root: &Path) -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-struct LocalAcl(*mut ACL);
-
-impl Drop for LocalAcl {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                LocalFree(self.0.cast::<core::ffi::c_void>() as HLOCAL);
-            }
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -720,59 +381,11 @@ fn deny_mask(right: FsRight) -> u32 {
     }
 }
 
-fn explicit_access(sid: PSID, mode: ACCESS_MODE, rights: u32) -> EXPLICIT_ACCESS_W {
-    EXPLICIT_ACCESS_W {
-        grfAccessPermissions: rights,
-        grfAccessMode: mode,
-        grfInheritance: OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
-        Trustee: TRUSTEE_W {
-            pMultipleTrustee: ptr::null_mut(),
-            MultipleTrusteeOperation: 0,
-            TrusteeForm: TRUSTEE_IS_SID,
-            TrusteeType: TRUSTEE_IS_UNKNOWN,
-            ptstrName: sid.cast::<u16>() as PWSTR,
-        },
-    }
-}
-
-fn copy_sid(sid: PSID) -> io::Result<Vec<u8>> {
-    let len = unsafe { GetLengthSid(sid) };
-    if len == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut storage = vec![0u8; len as usize];
-    let copied = unsafe { CopySid(len, storage.as_mut_ptr().cast(), sid) };
-    win32_bool(copied)?;
-    Ok(storage)
-}
-
-fn wide_null(value: &OsStr) -> Vec<u16> {
-    value.encode_wide().chain(std::iter::once(0)).collect()
-}
-
-fn win32_status(status: u32) -> io::Result<()> {
-    if status == ERROR_SUCCESS {
-        Ok(())
-    } else {
-        Err(io::Error::from_raw_os_error(status as i32))
-    }
-}
-
-fn win32_bool(ok: i32) -> io::Result<()> {
-    if ok != 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_APPEND_DATA, FILE_EXECUTE, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_READ_EA,
-        FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, READ_CONTROL, SYNCHRONIZE,
-    };
+    use crate::dacl::tests::{drop_inherited, inherits, temp_dir};
+    use windows_sys::Win32::Storage::FileSystem::{READ_CONTROL, SYNCHRONIZE};
 
     #[test]
     fn rights_are_independent() {
@@ -806,20 +419,105 @@ mod tests {
     }
 
     #[test]
-    fn allow_and_deny_target_different_principals() {
-        let sid = 1usize as PSID;
-        let allow = explicit_access(sid, GRANT_ACCESS, allow_mask(FsRight::Read));
-        let deny = explicit_access(sid, DENY_ACCESS, deny_mask(FsRight::Read));
+    fn a_root_gets_one_ace_per_principal_and_effect() {
+        let principals = principals();
+        let Principals {
+            package,
+            filesystem,
+            reallow,
+        } = &principals;
+        let rules = [
+            rule("root", FsRight::Read, RuleEffect::Allow),
+            rule("root", FsRight::Write, RuleEffect::Allow),
+            rule("root/secret", FsRight::Read, RuleEffect::Deny),
+            rule("root/secret", FsRight::Write, RuleEffect::Deny),
+            rule("root/secret/shown", FsRight::Read, RuleEffect::Allow),
+        ];
 
-        assert_eq!(allow.grfAccessMode, GRANT_ACCESS);
-        assert_eq!(deny.grfAccessMode, DENY_ACCESS);
-        assert_eq!(allow.Trustee.ptstrName as usize, sid as usize);
-        assert_eq!(deny.Trustee.ptstrName as usize, sid as usize);
+        let mut shown = vec![
+            Ace::allow(package.clone(), allow_mask(FsRight::Read)),
+            Ace::allow(reallow.clone(), deny_mask(FsRight::Read)),
+        ];
+        shown.sort_by(|a, b| a.sid.cmp(&b.sid));
         assert_eq!(
-            allow.grfInheritance,
-            OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
+            aces_by_root(&rules, &principals),
+            BTreeMap::from([
+                (
+                    Path::new("root"),
+                    vec![Ace::allow(
+                        package.clone(),
+                        allow_mask(FsRight::Read) | allow_mask(FsRight::Write),
+                    )],
+                ),
+                (
+                    Path::new("root/secret"),
+                    vec![Ace::deny(
+                        filesystem.clone(),
+                        deny_mask(FsRight::Read) | deny_mask(FsRight::Write),
+                    )],
+                ),
+                (Path::new("root/secret/shown"), shown),
+            ])
         );
-        assert_eq!(deny.grfInheritance, allow.grfInheritance);
+    }
+
+    #[test]
+    fn an_unchanged_policy_writes_nothing_even_when_every_root_is_checked() {
+        let root = temp_dir("unchanged");
+        let child = root.join("child");
+        std::fs::write(&child, "").unwrap();
+        let rules = [
+            rule(root.as_path(), FsRight::Read, RuleEffect::Allow),
+            rule(root.as_path(), FsRight::Write, RuleEffect::Allow),
+        ];
+        apply(&rules, None);
+
+        drop_inherited(&child);
+        apply(&rules, Some(&rules));
+
+        assert!(!inherits(&child));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_changed_policy_writes_only_the_roots_it_changes() {
+        let [kept, changed] = ["kept", "changed"].map(temp_dir);
+        let child = kept.join("child");
+        std::fs::write(&child, "").unwrap();
+        let before = [
+            rule(kept.as_path(), FsRight::Read, RuleEffect::Allow),
+            rule(changed.as_path(), FsRight::Read, RuleEffect::Allow),
+        ];
+        let after = [
+            rule(kept.as_path(), FsRight::Read, RuleEffect::Allow),
+            rule(changed.as_path(), FsRight::Write, RuleEffect::Allow),
+        ];
+        apply(&before, None);
+
+        drop_inherited(&child);
+        apply(&after, Some(&before));
+
+        assert!(!inherits(&child));
+        let write = [Ace::allow(principals().package, allow_mask(FsRight::Write))];
+        assert!(holds(&changed, &write, &principals()).unwrap());
+        for root in [kept, changed] {
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn descendants_are_written_again_until_a_manifest_vouches_for_them() {
+        let root = temp_dir("interrupted");
+        let child = root.join("child");
+        std::fs::write(&child, "").unwrap();
+        let rules = [rule(root.as_path(), FsRight::Read, RuleEffect::Allow)];
+        apply(&rules, None);
+
+        drop_inherited(&child);
+        apply(&rules, None);
+
+        assert!(inherits(&child));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -958,24 +656,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    fn apply(rules: &[Rule], previous: Option<&[Rule]>) {
+        let every_root = WindowsAclVerification::AllRoots;
+        reconcile(rules, previous, &principals(), every_root).unwrap();
+    }
+
+    fn principals() -> Principals {
+        Principals::derive("guardrail-acl-test", "acl-test").unwrap()
+    }
+
+    fn rule(path: impl Into<PathBuf>, right: FsRight, effect: RuleEffect) -> Rule {
+        Rule {
+            path: path.into(),
+            right,
+            effect,
+        }
+    }
+
     fn file_specific_rights(rights: u32) -> u32 {
         rights & !(READ_CONTROL | SYNCHRONIZE)
-    }
-
-    fn temp_dir(label: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "guardrail-acl-{label}-{}-{}",
-            std::process::id(),
-            unique_suffix()
-        ));
-        std::fs::create_dir(&path).unwrap();
-        path
-    }
-
-    fn unique_suffix() -> u128 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
     }
 }

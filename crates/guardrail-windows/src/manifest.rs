@@ -6,8 +6,7 @@
 //!
 //! * `manifest` — the canonical filesystem rules whose ACEs are currently
 //!   applied on disk. Written after every successful application; read on the
-//!   next run to decide between "verify only", "apply a set-diff", or "rebuild
-//!   from scratch".
+//!   next run to tell which roots have to be written again.
 //! * `active` — an advisory cross-process marker. Every live sandbox holds an
 //!   open handle without `FILE_SHARE_DELETE`; a process wanting to change the
 //!   namespace's policy probes by deleting the file. Deletion succeeding means
@@ -52,7 +51,7 @@ pub(crate) fn namespace_dir(
 }
 
 /// Read the previously-applied canonical rules. `Ok(None)` when no manifest
-/// exists or it cannot be parsed — both mean "rebuild from scratch".
+/// exists or it cannot be parsed — both mean that no root can be trusted.
 pub(crate) fn load(dir: &Path) -> io::Result<Option<Vec<Rule>>> {
     let mut text = String::new();
     match File::open(dir.join("manifest")) {

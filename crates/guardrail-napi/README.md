@@ -1129,8 +1129,9 @@ Windows policy application is persistent, cross-process state keyed by
 - A per-namespace manifest (default `%LOCALAPPDATA%\guardrail\<namespace>`,
   overridable with `windowsManifestDir`) records the applied policy. The next
   build with an unchanged policy verifies instead of re-propagating ACEs over
-  the tree (typically milliseconds instead of seconds); a changed policy
-  applies only the difference; damaged state rebuilds from scratch.
+  the tree (typically milliseconds instead of seconds). When the policy
+  changed or its ACEs were damaged, only the roots concerned are rewritten,
+  each of them once however many rules name it.
 - `windowsAclVerification` controls the unchanged-policy check: `"none"`,
   `"deny-roots"` (default — re-checks the confidentiality-critical deny
   roots, healing e.g. an atomic-save replacement of a denied file), or
@@ -1191,8 +1192,8 @@ Notes:
   implicitly request it.
 - Rules follow last-rule-wins in array order, including re-allowing a child
   beneath a denied directory.
-- Granting a path rewrites DACLs across that whole tree (and removes them
-  when the sandbox is dropped). Grant the narrowest directory that works —
+- Granting a path rewrites DACLs across that whole tree, and again when its
+  rules change. Grant the narrowest directory that works —
   never a large shared tree like a package-manager store root; the
   propagation is slow and briefly perturbs concurrent access to that tree.
 - Files created under one `windowsCacheNamespace` carry that namespace's

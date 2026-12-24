@@ -177,8 +177,8 @@ impl SandboxConfig {
 /// namespace's filesystem policy is unchanged since the previous run.
 ///
 /// Ordinary host tooling (checkouts, atomic saves) can replace a rule root and
-/// shed its ACEs without any malice; verification detects that and triggers a
-/// rebuild ("self-heal"). More verification costs more DACL reads at startup.
+/// shed its ACEs without any malice; verification detects that and puts them
+/// back ("self-heal"). More verification costs more DACL reads at startup.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]

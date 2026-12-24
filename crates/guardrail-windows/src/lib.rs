@@ -74,11 +74,11 @@
 //!   (default `%LOCALAPPDATA%\guardrail\<namespace>`, override with
 //!   `windows_manifest_dir`) are persistent host state: nothing is removed
 //!   when a sandbox drops. The next run verifies an unchanged policy
-//!   (`windows_acl_verification`: none / deny roots [default] / all roots,
-//!   with a full rebuild as self-heal on mismatch), applies a changed policy
-//!   as a set-diff of canonical ACEs, and [`cleanup_namespace`] retires a
-//!   namespace explicitly. A namespace active in another process only admits
-//!   an identical filesystem policy.
+//!   (`windows_acl_verification`: none / deny roots [default] / all roots).
+//!   When the policy changed, or a check failed, each root whose ACEs are not
+//!   the ones it ought to have is written again, once however many rules name
+//!   it. [`cleanup_namespace`] retires a namespace explicitly. A namespace
+//!   active in another process only admits an identical filesystem policy.
 //!
 //! # In-band denial contract
 //!
@@ -142,10 +142,10 @@
 //!   unnecessary, since AppContainers already reach `C:\Windows` etc. through
 //!   built-in `ALL [RESTRICTED] APPLICATION PACKAGES` ACEs.
 //! * Rule application rewrites DACLs across the whole granted tree the first
-//!   time a policy is applied (and when it changes). Granting a large shared
-//!   tree (a package store, another application's install root) is slow and
-//!   briefly perturbs concurrent access-checks on it; grant the narrowest
-//!   directory that works.
+//!   time a policy is applied (and when that tree's rules change). Granting a
+//!   large shared tree (a package store, another application's install root)
+//!   is slow and briefly perturbs concurrent access-checks on it; grant the
+//!   narrowest directory that works.
 //! * The spawn environment starts empty. AppContainer process creation itself
 //!   needs `SystemRoot`, `LOCALAPPDATA`, and `USERPROFILE` (missing them
 //!   fails with `ERROR_ENVVAR_NOT_FOUND`); tools typically also want `PATH`,
@@ -181,11 +181,13 @@ mod acl;
 mod appcontainer;
 mod backend;
 mod cache;
+mod dacl;
 mod handle;
 mod host;
 mod job;
 mod manifest;
 mod process;
+mod sid;
 
 pub use backend::WindowsBackend;
 pub use cache::cleanup_namespace;
