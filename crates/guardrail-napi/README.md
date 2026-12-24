@@ -1100,7 +1100,8 @@ Because the two device grants reset on reboot, register the helper as a boot
 task (elevated, one-time):
 
 ```
-guardrail-host-setup --register    # applies all grants + registers a SYSTEM boot task
+guardrail-host-setup --register    # applies all grants + registers a SYSTEM boot task,
+                                   # which runs a copy in Program Files\guardrail
 guardrail-host-setup --unregister  # removes the boot task
 guardrail-host-setup --revert      # subtracts every grant this helper added
 ```
