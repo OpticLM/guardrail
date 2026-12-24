@@ -2,6 +2,9 @@ name: Build Windows Host Setup
 
 'on':
   workflow_dispatch: null
+  push:
+    branches:
+      - claude/project-thread-4q59u7
 
 permissions:
   contents: read
@@ -36,6 +39,31 @@ jobs:
       - name: Name the binary after its architecture
         # Files of one GitHub release need distinct names.
         run: cp "target/${{ matrix.target }}/release/guardrail-host-setup.exe" "$BINARY"
+      - name: Try it
+        if: matrix.arch == 'x64'
+        shell: pwsh
+        run: |
+          mkdir C:\dl | Out-Null; Copy-Item $env:BINARY C:\dl\
+          # A planted schtasks.exe that leaves a mark when run, and a forged ProgramFiles.
+          Set-Content C:\dl\p.rs 'fn main(){ std::fs::write("C:\\dl\\PLANTED-RAN","x").unwrap(); }'
+          rustc --target x86_64-pc-windows-msvc -o C:\dl\schtasks.exe C:\dl\p.rs
+          $real = $env:ProgramFiles
+          $env:ProgramFiles = 'C:\forged'; $env:SystemRoot_ = 'x'
+          & "C:\dl\$env:BINARY" --register; "register: $LASTEXITCODE"
+          $env:ProgramFiles = $real
+          "planted ran: $(Test-Path C:\dl\PLANTED-RAN); forged used: $(Test-Path C:\forged)"
+          & $env:SystemRoot\System32\schtasks.exe /Query /TN guardrail-host-setup /V /FO LIST | Select-String 'Task To Run|Run As'
+          icacls 'C:\Program Files\guardrail\guardrail-host-setup.exe'
+          icacls 'C:\Program Files\guardrail'
+          "same file: $((Get-FileHash $env:BINARY).Hash -eq (Get-FileHash 'C:\Program Files\guardrail\guardrail-host-setup.exe').Hash)"
+          & "C:\dl\$env:BINARY" --revert; & "C:\dl\$env:BINARY" --check; "after revert: $LASTEXITCODE"
+          Remove-Item "C:\dl\$env:BINARY"
+          & $env:SystemRoot\System32\schtasks.exe /Run /TN guardrail-host-setup; Start-Sleep 5
+          & 'C:\Program Files\guardrail\guardrail-host-setup.exe' --check; "after the task ran: $LASTEXITCODE"
+          & 'c:\program files\GUARDRAIL\guardrail-host-setup.exe' --register; "register from the copy: $LASTEXITCODE"
+          & 'C:\Program Files\guardrail\guardrail-host-setup.exe' --unregister; "unregister: $LASTEXITCODE"
+          & $env:SystemRoot\System32\schtasks.exe /Query /TN guardrail-host-setup; "query after: $LASTEXITCODE"
+          exit 0
       - name: Upload
         uses: actions/upload-artifact@v7
         with:
