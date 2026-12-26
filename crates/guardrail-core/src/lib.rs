@@ -24,7 +24,7 @@ mod process;
 
 pub use backend::Backend;
 pub use command::{SandboxCommand, StdioMode};
-pub use config::{ResourceLimits, SandboxConfig, WindowsAclVerification};
+pub use config::{ResourceLimits, SandboxConfig};
 pub use error::{Error, Result};
 pub use policy::{
     FsAccess, FsExplanation, FsRight, NetworkPolicy, UserNamespacePolicy, canonicalize_for_explain,

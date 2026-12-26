@@ -39,8 +39,7 @@ pub fn base() -> SandboxConfig {
         linux_user_namespaces: UserNamespacePolicy::Deny,
         linux_audit_denials: false,
         windows_cache_namespace: None,
-        windows_manifest_dir: None,
-        windows_acl_verification: guardrail_core::WindowsAclVerification::default(),
+        windows_com: false,
     }
 }
 
@@ -59,8 +58,7 @@ pub fn read_only_base() -> SandboxConfig {
         linux_user_namespaces: UserNamespacePolicy::Deny,
         linux_audit_denials: false,
         windows_cache_namespace: None,
-        windows_manifest_dir: None,
-        windows_acl_verification: guardrail_core::WindowsAclVerification::default(),
+        windows_com: false,
     }
 }
 

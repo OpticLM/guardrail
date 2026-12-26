@@ -23,11 +23,15 @@ use windows_sys::Win32::Security::Authorization::{
     SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::{
-    ACE_HEADER, ACL, AddAce, DACL_SECURITY_INFORMATION, GetAce, GetSecurityDescriptorControl,
-    INHERITED_ACE, InitializeAcl, InitializeSecurityDescriptor, NO_INHERITANCE,
-    PSECURITY_DESCRIPTOR, SE_DACL_AUTO_INHERIT_REQ, SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED,
-    SECURITY_DESCRIPTOR, SUB_CONTAINERS_AND_OBJECTS_INHERIT, SetFileSecurityW,
-    SetSecurityDescriptorControl, SetSecurityDescriptorDacl,
+    ACE_HEADER, ACL, AddAce, DACL_SECURITY_INFORMATION, GENERIC_MAPPING, GetAce, GetFileSecurityW,
+    GetSecurityDescriptorControl, INHERIT_ONLY_ACE, INHERITED_ACE, InitializeAcl,
+    InitializeSecurityDescriptor, MapGenericMask, NO_INHERITANCE, PSECURITY_DESCRIPTOR,
+    SE_DACL_AUTO_INHERIT_REQ, SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED, SECURITY_DESCRIPTOR,
+    SUB_CONTAINERS_AND_OBJECTS_INHERIT, SetFileSecurityW, SetSecurityDescriptorControl,
+    SetSecurityDescriptorDacl, UNPROTECTED_DACL_SECURITY_INFORMATION,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
 };
 
 use crate::handle::bool_result;
@@ -152,18 +156,26 @@ pub(crate) fn revise(
     match reach {
         // SAFETY: `dacl` holds a valid ACL.
         Reach::Object => unsafe { current.replace(path, dacl.0.cast()) },
-        // SAFETY: nul-terminated path and valid ACL, both live for the call.
-        Reach::Subtree => win32_status(unsafe {
-            SetNamedSecurityInfoW(
-                wide_null(path).as_ptr(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                dacl.0.cast(),
-                ptr::null_mut(),
-            )
-        }),
+        // Without the flag an object that was moved keeps the inherited ACEs of
+        // where it came from. A protected DACL has to stay protected.
+        Reach::Subtree => {
+            let inherits = match current.is_protected(path)? {
+                true => 0,
+                false => UNPROTECTED_DACL_SECURITY_INFORMATION,
+            };
+            // SAFETY: nul-terminated path and valid ACL, both live for the call.
+            win32_status(unsafe {
+                SetNamedSecurityInfoW(
+                    wide_null(path).as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | inherits,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    dacl.0.cast(),
+                    ptr::null_mut(),
+                )
+            })
+        }
     }
 }
 
@@ -202,9 +214,15 @@ impl Dacl {
         self.acl.is_null()
     }
 
-    /// Whether ACEs of the parent directory stay out of this DACL.
-    pub(crate) fn is_protected(&self) -> io::Result<bool> {
-        Ok(self.control()? & SE_DACL_PROTECTED != 0)
+    /// Whether ACEs of the parent directory stay out of this DACL, which is
+    /// that of the object at `path`.
+    ///
+    /// `GetNamedSecurityInfoW` also calls the DACL of an object protected that
+    /// was moved here without `SE_DACL_AUTO_INHERITED`, because its ACEs are not
+    /// those of its new parent. What the object has on disk decides.
+    pub(crate) fn is_protected(&self, path: &Path) -> io::Result<bool> {
+        Ok(control(self.descriptor.0)? & SE_DACL_PROTECTED != 0
+            && stored_control(path)? & SE_DACL_PROTECTED != 0)
     }
 
     /// The object's own allow and deny ACEs, without the inherited ones.
@@ -213,6 +231,31 @@ impl Dacl {
         aces.into_iter()
             .filter_map(|bytes| Ace::explicit(bytes).transpose())
             .collect()
+    }
+
+    /// Whether an ACE names `sid`, inherited or not.
+    pub(crate) fn names(&self, sid: &Sid) -> io::Result<bool> {
+        Ok(self.aces()?.iter().any(|ace| sid.starts(&ace[8..])))
+    }
+
+    /// Whether `sid` is allowed all of `mask` on the object and, if that is a
+    /// directory, on what inherits from it.
+    pub(crate) fn allows(&self, sid: &Sid, mask: u32, directory: bool) -> io::Result<bool> {
+        let (mut here, mut beneath) = (0, 0);
+        for ace in self.aces()? {
+            if ace[0] != ACCESS_ALLOWED_ACE_TYPE || !sid.starts(&ace[8..]) {
+                continue;
+            }
+            let flags = u32::from(ace[1]);
+            let rights = specific(u32::from_le_bytes([ace[4], ace[5], ace[6], ace[7]]));
+            if flags & INHERIT_ONLY_ACE == 0 {
+                here |= rights;
+            }
+            if flags & SUB_CONTAINERS_AND_OBJECTS_INHERIT == SUB_CONTAINERS_AND_OBJECTS_INHERIT {
+                beneath |= rights;
+            }
+        }
+        Ok(here & mask == mask && (!directory || beneath & mask == mask))
     }
 
     /// Every ACE, as the bytes it occupies.
@@ -289,7 +332,7 @@ impl Dacl {
         const INHERITANCE: u16 =
             SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED | SE_DACL_AUTO_INHERIT_REQ;
 
-        let mut control = self.control()?;
+        let mut control = control(self.descriptor.0)?;
         // The kernel records SE_DACL_AUTO_INHERITED only when it is requested.
         if control & SE_DACL_AUTO_INHERITED != 0 {
             control |= SE_DACL_AUTO_INHERIT_REQ;
@@ -315,15 +358,58 @@ impl Dacl {
             ))
         }
     }
+}
 
-    fn control(&self) -> io::Result<u16> {
-        let (mut control, mut revision) = (0, 0);
-        // SAFETY: `descriptor` is valid, and so are the out-pointers.
-        bool_result(unsafe {
-            GetSecurityDescriptorControl(self.descriptor.0, &mut control, &mut revision)
-        })?;
-        Ok(control)
-    }
+/// The control bits of the security descriptor that the object at `path` has on
+/// disk.
+fn stored_control(path: &Path) -> io::Result<u16> {
+    let path = wide_null(path);
+    let mut bytes = 0;
+    // SAFETY: nul-terminated path. Without a buffer the call only reports the
+    // length it needs.
+    unsafe {
+        GetFileSecurityW(
+            path.as_ptr(),
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            0,
+            &mut bytes,
+        )
+    };
+    let mut descriptor = vec![0u32; (bytes as usize).div_ceil(size_of::<u32>())];
+    // SAFETY: `descriptor` has the `bytes` the call asked for.
+    bool_result(unsafe {
+        GetFileSecurityW(
+            path.as_ptr(),
+            DACL_SECURITY_INFORMATION,
+            descriptor.as_mut_ptr().cast(),
+            bytes,
+            &mut bytes,
+        )
+    })?;
+    control(descriptor.as_mut_ptr().cast())
+}
+
+/// The control bits of a valid security descriptor.
+fn control(descriptor: PSECURITY_DESCRIPTOR) -> io::Result<u16> {
+    let (mut control, mut revision) = (0, 0);
+    // SAFETY: the caller has `descriptor` valid, and the out-pointers are.
+    bool_result(unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) })?;
+    Ok(control)
+}
+
+/// The file rights that `mask` stands for. An ACE that only descendants inherit
+/// may hold generic rights, which Windows maps when it hands them down.
+fn specific(mut mask: u32) -> u32 {
+    let mapping = GENERIC_MAPPING {
+        GenericRead: FILE_GENERIC_READ,
+        GenericWrite: FILE_GENERIC_WRITE,
+        GenericExecute: FILE_GENERIC_EXECUTE,
+        GenericAll: FILE_ALL_ACCESS,
+    };
+    // SAFETY: both are locals.
+    unsafe { MapGenericMask(&mut mask, &mapping) };
+    mask
 }
 
 /// Memory that Windows allocated and the caller frees with `LocalFree`.
@@ -353,9 +439,7 @@ pub(crate) mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use windows_sys::Win32::Security::WinAuthenticatedUserSid;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ALL_ACCESS, FILE_GENERIC_READ, FILE_WRITE_DATA,
-    };
+    use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_DATA;
 
     use super::*;
 
@@ -396,7 +480,7 @@ pub(crate) mod tests {
     fn state(path: &Path) -> (Vec<Vec<u8>>, u16) {
         let dacl = Dacl::read(path).unwrap();
         let aces = dacl.aces().unwrap().into_iter().map(<[u8]>::to_vec);
-        (aces.collect(), dacl.control().unwrap())
+        (aces.collect(), control(dacl.descriptor.0).unwrap())
     }
 
     fn grant(mask: u32) -> Ace {
@@ -439,6 +523,38 @@ pub(crate) mod tests {
         assert_eq!(state(&dir), before);
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_a_grant_that_reaches_a_whole_tree_allows_it() {
+        let dir = temp_dir("allows");
+        let child = dir.join("child");
+        let Ace { sid, mask, .. } = grant(FILE_GENERIC_READ);
+        let allows = |path: &Path, mask, directory| {
+            let dacl = Dacl::read(path).unwrap();
+            dacl.allows(&sid, mask, directory).unwrap()
+        };
+
+        revise(&dir, Reach::Object, &[], &[grant(mask)]).unwrap();
+        assert!(!allows(&dir, mask, true));
+        revise(&dir, Reach::Subtree, &[], &[grant(mask)]).unwrap();
+        std::fs::write(&child, "").unwrap();
+        assert!(allows(&dir, mask, true));
+        assert!(allows(&child, mask, false));
+        assert!(!allows(&dir, mask | FILE_WRITE_DATA, true));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn generic_rights_stand_for_file_rights() {
+        use windows_sys::Win32::Foundation::{GENERIC_EXECUTE, GENERIC_READ};
+
+        assert_eq!(
+            specific(GENERIC_READ | GENERIC_EXECUTE),
+            FILE_GENERIC_READ | FILE_GENERIC_EXECUTE
+        );
+        assert_eq!(specific(FILE_WRITE_DATA), FILE_WRITE_DATA);
     }
 
     #[test]

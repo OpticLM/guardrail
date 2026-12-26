@@ -16,6 +16,12 @@ export declare class Sandbox {
   spawn(command: string, args?: Array<string> | undefined | null, options?: SandboxSpawnOptions | undefined | null): SandboxChild
   /** Explain which filesystem rule decides `right` at `path`. */
   explain(path: string, right: FsRight): FsExplanation
+  /**
+   * Windows only: the allowed paths that the child cannot reach all the
+   * same, because this user may not change their permissions. Empty on other
+   * platforms.
+   */
+  get windowsUngranted(): Array<UngrantedPath>
 }
 
 /**
@@ -73,13 +79,12 @@ export declare class SandboxChild {
 }
 
 /**
- * Windows only: retire a persistent cache namespace — remove every guardrail
- * ACE its manifest records, delete its AppContainer profile, and delete its
- * manifest directory. `namespace`/`manifestDir` mirror the
- * `windowsCacheNamespace`/`windowsManifestDir` options. Fails while the
- * namespace is active in any process. Throws on non-Windows platforms.
+ * Windows only: delete the AppContainer profile of a namespace, and the
+ * directory its children kept state in. `namespace` mirrors the
+ * `windowsCacheNamespace` option. Let its children end first. Throws on
+ * non-Windows platforms.
  */
-export declare function cleanupWindowsNamespace(namespace?: string | undefined | null, manifestDir?: string | undefined | null): void
+export declare function cleanupWindowsNamespace(namespace?: string | undefined | null): void
 
 /** The result of awaiting a child's exit. */
 export interface ExitResult {
@@ -209,20 +214,20 @@ export interface SandboxOptions {
    * transitive imports, and keep them outside child-writable paths.
    */
   darwinSandboxProfiles?: Array<string>
-  /** Windows-only AppContainer cache namespace; ignored on other platforms. */
+  /**
+   * Windows-only name of the AppContainer profile the children run in;
+   * ignored on other platforms. Children of one namespace share a profile
+   * directory and see each other's named objects, whichever sandbox or
+   * process started them.
+   */
   windowsCacheNamespace?: string
   /**
-   * Windows-only override for the directory holding per-namespace ACL
-   * manifests (defaults to `%LOCALAPPDATA%\guardrail`); ignored on other
-   * platforms.
+   * Windows-only opt-in: let the children use COM; `false` if omitted,
+   * ignored on other platforms. A child can then ask for services outside
+   * the sandbox, each of which decides for itself whether it accepts a
+   * caller from an AppContainer. `dotnet` does not start without it.
    */
-  windowsManifestDir?: string
-  /**
-   * Windows-only startup ACL verification for an unchanged policy:
-   * `"none"` | `"deny-roots"` (default) | `"all-roots"`; ignored on other
-   * platforms.
-   */
-  windowsAclVerification?: string
+  windowsCom?: boolean
 }
 
 /** Per-spawn launch options for a reusable [`Sandbox`]. */
@@ -322,20 +327,20 @@ export interface SpawnOptions {
    * transitive imports, and keep them outside child-writable paths.
    */
   darwinSandboxProfiles?: Array<string>
-  /** Windows-only AppContainer cache namespace; ignored on other platforms. */
+  /**
+   * Windows-only name of the AppContainer profile the children run in;
+   * ignored on other platforms. Children of one namespace share a profile
+   * directory and see each other's named objects, whichever sandbox or
+   * process started them.
+   */
   windowsCacheNamespace?: string
   /**
-   * Windows-only override for the directory holding per-namespace ACL
-   * manifests (defaults to `%LOCALAPPDATA%\guardrail`); ignored on other
-   * platforms.
+   * Windows-only opt-in: let the children use COM; `false` if omitted,
+   * ignored on other platforms. A child can then ask for services outside
+   * the sandbox, each of which decides for itself whether it accepts a
+   * caller from an AppContainer. `dotnet` does not start without it.
    */
-  windowsManifestDir?: string
-  /**
-   * Windows-only startup ACL verification for an unchanged policy:
-   * `"none"` | `"deny-roots"` (default) | `"all-roots"`; ignored on other
-   * platforms.
-   */
-  windowsAclVerification?: string
+  windowsCom?: boolean
   /** Working directory for the child. Defaults to the parent's cwd. */
   cwd?: string
   /**
@@ -363,6 +368,14 @@ export interface SpawnOptions {
 export type StdioMode =  'inherit'|
 'pipe'|
 'ignore';
+
+/** An allowed path that a Windows sandbox could not open to its children. */
+export interface UngrantedPath {
+  /** The path, as its rule has it. */
+  path: string
+  /** What Windows said. */
+  reason: string
+}
 
 /**
  * Linux-only user-namespace policy for the child: `"deny"` | `"allow"`.

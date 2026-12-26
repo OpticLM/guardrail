@@ -222,6 +222,60 @@ fn main() {
                 unsafe { CloseHandle(handle) };
             }
         }
+        #[cfg(windows)]
+        "etw-register" => {
+            use windows_sys::Win32::System::Diagnostics::Etw::EventRegister;
+            use windows_sys::core::GUID;
+
+            let provider = GUID::from_u128(0x6f0c_9d5e_3b1a_4f27_8c44_2e51_7ad9_60b3);
+            let mut registration = Default::default();
+            // SAFETY: a provider without a callback, and a valid out-pointer.
+            let status =
+                unsafe { EventRegister(&provider, None, std::ptr::null(), &mut registration) };
+            if status != 0 {
+                eprintln!("etw-register failed: {status}");
+                exit(3);
+            }
+        }
+        #[cfg(windows)]
+        "com-initialize" => {
+            use windows_sys::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+
+            // SAFETY: this thread has not chosen an apartment yet.
+            let result = unsafe { CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32) };
+            if result < 0 {
+                eprintln!("com-initialize failed: {result:#010x}");
+                exit(3);
+            }
+        }
+        #[cfg(windows)]
+        "tls-credentials" => {
+            use windows_sys::Win32::Security::Authentication::Identity::{
+                AcquireCredentialsHandleW, SECPKG_CRED_OUTBOUND, UNISP_NAME_W,
+            };
+
+            let mut credentials = Default::default();
+            let mut expiry = 0;
+            // SAFETY: the package's name is nul-terminated, the out-pointers
+            // are valid, and every other argument may be null.
+            let status = unsafe {
+                AcquireCredentialsHandleW(
+                    std::ptr::null(),
+                    UNISP_NAME_W,
+                    SECPKG_CRED_OUTBOUND,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    None,
+                    std::ptr::null(),
+                    &mut credentials,
+                    &mut expiry,
+                )
+            };
+            if status != 0 {
+                eprintln!("tls-credentials failed: {status:#010x}");
+                exit(3);
+            }
+        }
         "tcp-connect" => {
             let host = required_arg(&args, 2);
             let port = required_arg(&args, 3);
@@ -237,7 +291,7 @@ fn main() {
         }
         _ => {
             eprintln!(
-                "usage: guardrail-windows-probe <echo-env|check-env|echo-stdio|stdin-echo|read-handle|alloc|spin|read-file|delayed-read-file|write-file|write-nul|overwrite-file|delete-file|rename-file|tcp-connect|tcp-bind [host]> ..."
+                "usage: guardrail-windows-probe <echo-env|check-env|echo-stdio|stdin-echo|read-handle|alloc|spin|read-file|delayed-read-file|write-file|write-nul|overwrite-file|delete-file|rename-file|etw-register|com-initialize|tls-credentials|tcp-connect|tcp-bind [host]> ..."
             );
             exit(2);
         }

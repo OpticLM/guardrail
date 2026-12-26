@@ -59,8 +59,7 @@ pub struct ResourceLimits {
 ///     linux_audit_denials: false,
 ///     darwin_sandbox_profiles: vec![],
 ///     windows_cache_namespace: None,
-///     windows_manifest_dir: None,
-///     windows_acl_verification: WindowsAclVerification::default(),
+///     windows_com: false,
 /// };
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -150,18 +149,23 @@ pub struct SandboxConfig {
     /// Review every profile and its transitive imports, and keep profile files
     /// outside paths writable by the sandboxed child.
     pub darwin_sandbox_profiles: Vec<PathBuf>,
-    /// Windows-only cache namespace for reusable AppContainer profiles and ACLs.
-    ///
-    /// Use distinct namespaces for sandboxes whose filesystem policies may be
-    /// active at the same time. Non-Windows backends ignore this field.
-    pub windows_cache_namespace: Option<String>,
-    /// Windows-only override for the directory holding per-namespace ACL
-    /// manifests (defaults to `%LOCALAPPDATA%\guardrail`). Non-Windows
+    /// Windows-only name of the AppContainer profile the children run in,
+    /// shared by every sandbox that names it, across processes. Non-Windows
     /// backends ignore this field.
-    pub windows_manifest_dir: Option<PathBuf>,
-    /// Windows-only startup verification level for a namespace whose policy is
-    /// unchanged since the last run. Non-Windows backends ignore this field.
-    pub windows_acl_verification: WindowsAclVerification,
+    ///
+    /// Children of one namespace share a profile directory (which Windows makes
+    /// their `LOCALAPPDATA` and `TEMP`) and see each other's named objects. Use
+    /// distinct namespaces to keep sandboxes apart. A namespace says nothing
+    /// about filesystem access, which each sandbox has by its own `fs`.
+    pub windows_cache_namespace: Option<String>,
+    /// Windows-only: let the children use COM. Non-Windows backends ignore this
+    /// field.
+    ///
+    /// Off by default, because it lets a child ask for services outside the
+    /// sandbox, each of which decides for itself whether it accepts a caller
+    /// from an AppContainer. The .NET SDK's `dotnet` command does not start
+    /// without it.
+    pub windows_com: bool,
 }
 
 impl SandboxConfig {
@@ -171,23 +175,4 @@ impl SandboxConfig {
     pub fn explain(&self, path: &std::path::Path, right: FsRight) -> FsExplanation {
         explain(&self.fs, path, right)
     }
-}
-
-/// How thoroughly the Windows backend re-checks on-disk ACL state when a
-/// namespace's filesystem policy is unchanged since the previous run.
-///
-/// Ordinary host tooling (checkouts, atomic saves) can replace a rule root and
-/// shed its ACEs without any malice; verification detects that and puts them
-/// back ("self-heal"). More verification costs more DACL reads at startup.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
-pub enum WindowsAclVerification {
-    /// Trust the manifest; read no DACLs.
-    None,
-    /// Verify deny rule roots only (the confidentiality-critical ones).
-    #[default]
-    DenyRoots,
-    /// Verify every rule root.
-    AllRoots,
 }

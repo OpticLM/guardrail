@@ -1,344 +1,217 @@
-//! AppContainer profile creation and process capability helpers.
+//! The AppContainer that a sandbox's children run in: its profile, and the
+//! capabilities of its tokens.
 
 #![cfg(windows)]
 
 use std::ffi::OsStr;
 use std::io;
-
+use std::marker::PhantomData;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr;
 
-use guardrail_core::{Error, NetworkPolicy, Result};
-use windows_sys::Win32::Foundation::{HLOCAL, LocalFree};
+use guardrail_core::{NetworkPolicy, SandboxConfig};
 use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
 };
 use windows_sys::Win32::Security::{
-    AllocateAndInitializeSid, DeriveCapabilitySidsFromName, FreeSid, PSID, SECURITY_CAPABILITIES,
-    SID_AND_ATTRIBUTES, SID_IDENTIFIER_AUTHORITY, WELL_KNOWN_SID_TYPE,
-    WinCapabilityInternetClientServerSid, WinCapabilityInternetClientSid,
+    FreeSid, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES, WinCapabilityInternetClientServerSid,
+    WinCapabilityInternetClientSid,
 };
 
-use crate::handle::bool_result;
 use crate::sid::Sid;
 
 const SE_GROUP_ENABLED: u32 = 4;
 const ERROR_ALREADY_EXISTS: i32 = 183;
+const DEFAULT_NAMESPACE: &str = "default";
 
-/// The SIDs that stand for a namespace's sandbox on the host. They are derived
-/// from the namespace alone, so every process using it gets the same ones — the
-/// precondition for cross-process ACE reuse.
-pub(crate) struct Principals {
-    /// The AppContainer's package SID, which allow rules grant.
-    pub(crate) package: Sid,
-    /// Restricting SID that deny rules deny.
-    pub(crate) filesystem: Sid,
-    /// Restricting SID whose explicit grants shadow inherited denies.
-    pub(crate) reallow: Sid,
+pub(crate) struct AppContainer {
+    package: Sid,
+    capabilities: Vec<Sid>,
 }
 
-impl Principals {
-    /// Does not create the profile, so that cleanup can use it without
-    /// resurrecting registry state.
-    pub(crate) fn derive(profile_name: &str, namespace: &str) -> io::Result<Self> {
+impl AppContainer {
+    /// Create, or attach to, the profile of the configuration's namespace, for
+    /// children that have the capabilities `granted` too.
+    pub(crate) fn create(config: &SandboxConfig, granted: Vec<Sid>) -> io::Result<Self> {
+        let name = wide_null(&profile_name(config.windows_cache_namespace.as_deref()));
+        let display = wide_null("guardrail sandbox");
+        let registered = capabilities(NetworkPolicy::Full, false)?;
+        let registered = Attributes::of(&registered);
+        let mut created = ptr::null_mut();
+        // SAFETY: nul-terminated strings, SIDs that `registered` points to, and
+        // an out-pointer to a SID that is freed here.
+        let result = unsafe {
+            let result = CreateAppContainerProfile(
+                name.as_ptr(),
+                display.as_ptr(),
+                display.as_ptr(),
+                registered.entries.as_ptr(),
+                registered.entries.len() as u32,
+                &mut created,
+            );
+            if !created.is_null() {
+                FreeSid(created);
+            }
+            result
+        };
+        match hresult(result) {
+            Err(err) if err.raw_os_error() == Some(ERROR_ALREADY_EXISTS) => {}
+            created => created?,
+        }
+
+        let mut capabilities = capabilities(config.network, config.windows_com)?;
+        capabilities.extend(granted);
         Ok(Self {
-            package: package_sid(&wide_null(OsStr::new(profile_name)))?,
-            filesystem: restricting_sid(4, namespace)?,
-            reallow: restricting_sid(5, namespace)?,
+            package: package_sid(&name)?,
+            capabilities,
         })
     }
 
-    pub(crate) fn all(&self) -> [&Sid; 3] {
-        [&self.package, &self.filesystem, &self.reallow]
-    }
-}
-
-pub(crate) struct AppContainerProfile {
-    principals: Principals,
-}
-
-impl AppContainerProfile {
-    /// Create (or attach to) the persistent profile for `name`. The profile is
-    /// never deleted on drop; `cleanup_namespace` retires it explicitly.
-    pub(crate) fn create(name: &str, namespace: &str) -> Result<Self> {
-        let name_wide = wide_null(OsStr::new(name));
-        let display = wide_null(OsStr::new("guardrail sandbox"));
-        let description = wide_null(OsStr::new("guardrail sandbox"));
-        let capabilities = CapabilitySet::for_network(NetworkPolicy::Full)
-            .map_err(|err| Error::confinement("appcontainer", err))?;
-        let mut created_sid = ptr::null_mut();
-
-        let hr = unsafe {
-            CreateAppContainerProfile(
-                name_wide.as_ptr(),
-                display.as_ptr(),
-                description.as_ptr(),
-                capabilities.as_ptr(),
-                capabilities.len(),
-                &mut created_sid,
-            )
-        };
-        if hr < 0 && hresult_code(hr) != ERROR_ALREADY_EXISTS {
-            return Err(Error::confinement("appcontainer", hresult_error(hr)));
-        }
-        if !created_sid.is_null() {
-            unsafe {
-                FreeSid(created_sid);
-            }
-        }
-
-        let principals = Principals::derive(name, namespace)
-            .map_err(|err| Error::confinement("appcontainer", err))?;
-        Ok(Self { principals })
-    }
-
-    pub(crate) fn principals(&self) -> &Principals {
-        &self.principals
-    }
-
-    pub(crate) fn security_capabilities(
-        &self,
-        network: NetworkPolicy,
-    ) -> Result<AppContainerSecurityCapabilities> {
-        AppContainerSecurityCapabilities::new(self.principals.package.as_psid(), network)
-            .map_err(|err| Error::confinement("appcontainer", err))
-    }
-}
-
-// Deliberately no Drop deleting the profile: the profile (and its SID) is
-// persistent per-namespace state, reused across processes so the on-disk
-// package-SID ACEs stay valid. `cleanup_namespace` deletes it explicitly.
-
-/// Delete the persistent AppContainer profile for `name` (namespace cleanup).
-pub(crate) fn delete_profile(name: &str) -> io::Result<()> {
-    let name_wide = wide_null(OsStr::new(name));
-    let hr = unsafe { DeleteAppContainerProfile(name_wide.as_ptr()) };
-    if hr < 0 {
-        return Err(hresult_error(hr));
-    }
-    Ok(())
-}
-
-fn package_sid(profile_name: &[u16]) -> io::Result<Sid> {
-    let mut raw = ptr::null_mut();
-    let hr = unsafe { DeriveAppContainerSidFromAppContainerName(profile_name.as_ptr(), &mut raw) };
-    if hr < 0 {
-        return Err(hresult_error(hr));
-    }
-    // SAFETY: the call succeeded, so `raw` is a valid SID to be freed here.
-    unsafe {
-        let sid = Sid::copied(raw);
-        FreeSid(raw);
-        sid
-    }
-}
-
-/// A SID under the null authority whose sub-authorities are derived
-/// deterministically from the namespace. Distinct sub-authority counts keep the
-/// guardrail-owned principals distinguishable from each other. Determinism is
-/// safe same-user: these SIDs only ever *restrict* the child, and any same-user
-/// process could mint them anyway.
-fn restricting_sid(sub_authority_count: u8, namespace: &str) -> io::Result<Sid> {
-    let mut sub_authorities = [0u32; 8];
-    for (index, sub_authority) in sub_authorities
-        .iter_mut()
-        .take(usize::from(sub_authority_count))
-        .enumerate()
-    {
-        let seed = format!("guardrail:{sub_authority_count}:{index}:{namespace}");
-        *sub_authority = crate::manifest::fnv1a64(seed.as_bytes()) as u32;
-    }
-
-    let authority = SID_IDENTIFIER_AUTHORITY { Value: [0; 6] };
-    let mut raw = ptr::null_mut();
-    let allocated = unsafe {
-        AllocateAndInitializeSid(
-            &authority,
-            sub_authority_count,
-            sub_authorities[0],
-            sub_authorities[1],
-            sub_authorities[2],
-            sub_authorities[3],
-            sub_authorities[4],
-            sub_authorities[5],
-            sub_authorities[6],
-            sub_authorities[7],
-            &mut raw,
-        )
-    };
-    bool_result(allocated)?;
-    // SAFETY: the call succeeded, so `raw` is a valid SID to be freed here.
-    unsafe {
-        let sid = Sid::copied(raw);
-        FreeSid(raw);
-        sid
-    }
-}
-
-fn named_capability_sid(name: &str) -> io::Result<Sid> {
-    let name_wide = wide_null(OsStr::new(name));
-    let mut group_sids: *mut PSID = ptr::null_mut();
-    let mut group_count = 0u32;
-    let mut capability_sids: *mut PSID = ptr::null_mut();
-    let mut capability_count = 0u32;
-    let derived = unsafe {
-        DeriveCapabilitySidsFromName(
-            name_wide.as_ptr(),
-            &mut group_sids,
-            &mut group_count,
-            &mut capability_sids,
-            &mut capability_count,
-        )
-    };
-    let result = bool_result(derived).and_then(|()| {
-        if capability_count == 1 && !capability_sids.is_null() {
-            // SAFETY: the call reports one valid SID.
-            unsafe { Sid::copied(*capability_sids) }
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("capability {name} produced {capability_count} SIDs"),
-            ))
-        }
-    });
-
-    free_local_sid_array(group_sids, group_count);
-    free_local_sid_array(capability_sids, capability_count);
-    result
-}
-
-fn free_local_sid_array(sids: *mut PSID, count: u32) {
-    if sids.is_null() {
-        return;
-    }
-    for index in 0..count as usize {
-        let sid = unsafe { *sids.add(index) };
-        if !sid.is_null() {
-            unsafe {
-                LocalFree(sid as HLOCAL);
-            }
-        }
-    }
-    unsafe {
-        LocalFree(sids.cast::<core::ffi::c_void>() as HLOCAL);
-    }
-}
-
-pub(crate) struct CapabilitySet {
-    sids: Vec<Sid>,
-    attributes: Vec<SID_AND_ATTRIBUTES>,
-}
-
-impl CapabilitySet {
-    pub(crate) fn for_network(network: NetworkPolicy) -> io::Result<Self> {
-        let mut set = Self {
-            sids: Vec::new(),
-            attributes: Vec::new(),
-        };
-
-        // registryRead is unconditional: without it Winsock cannot load its
-        // protocol catalog (WSAStartup fails), which breaks ordinary programs
-        // far beyond networking — Go binaries, libcurl users, and msys tools
-        // fail at startup even for pure file work. Network-enabled policies
-        // additionally need the LPAC crypto and identity capabilities so
-        // schannel TLS can enumerate security packages (Chromium's network
-        // sandbox grants the same pair).
-        match network {
-            NetworkPolicy::Deny => {
-                set.push_named("registryRead")?;
-            }
-            NetworkPolicy::OutboundOnly => {
-                set.push_named("registryRead")?;
-                set.push_named("lpacCryptoServices")?;
-                set.push_named("lpacIdentityServices")?;
-                set.push(WinCapabilityInternetClientSid)?;
-            }
-            NetworkPolicy::Full => {
-                set.push_named("registryRead")?;
-                set.push_named("lpacCryptoServices")?;
-                set.push_named("lpacIdentityServices")?;
-                set.push(WinCapabilityInternetClientSid)?;
-                set.push(WinCapabilityInternetClientServerSid)?;
-            }
-        }
-
-        Ok(set)
-    }
-
-    fn push(&mut self, kind: WELL_KNOWN_SID_TYPE) -> io::Result<()> {
-        self.push_sid(Sid::well_known(kind)?)
-    }
-
-    fn push_named(&mut self, name: &str) -> io::Result<()> {
-        self.push_sid(named_capability_sid(name)?)
-    }
-
-    fn push_sid(&mut self, sid: Sid) -> io::Result<()> {
-        self.sids.push(sid);
-        let sid = self.sids.last().expect("just pushed").as_psid();
-        self.attributes.push(SID_AND_ATTRIBUTES {
-            Sid: sid,
-            Attributes: SE_GROUP_ENABLED,
-        });
-        Ok(())
-    }
-
-    fn as_ptr(&self) -> *const SID_AND_ATTRIBUTES {
-        if self.attributes.is_empty() {
-            ptr::null()
-        } else {
-            self.attributes.as_ptr()
-        }
-    }
-
-    fn as_mut_ptr(&mut self) -> *mut SID_AND_ATTRIBUTES {
-        if self.attributes.is_empty() {
-            ptr::null_mut()
-        } else {
-            self.attributes.as_mut_ptr()
-        }
-    }
-
-    fn len(&self) -> u32 {
-        self.attributes.len() as u32
-    }
-}
-
-pub(crate) struct AppContainerSecurityCapabilities {
-    _capabilities: CapabilitySet,
-    raw: SECURITY_CAPABILITIES,
-}
-
-impl AppContainerSecurityCapabilities {
-    fn new(sid: PSID, network: NetworkPolicy) -> io::Result<Self> {
-        let mut capabilities = CapabilitySet::for_network(network)?;
+    pub(crate) fn security_capabilities(&self) -> SecurityCapabilities<'_> {
+        let mut capabilities = Attributes::of(&self.capabilities);
         let raw = SECURITY_CAPABILITIES {
-            AppContainerSid: sid,
-            Capabilities: capabilities.as_mut_ptr(),
-            CapabilityCount: capabilities.len(),
+            AppContainerSid: self.package.as_psid(),
+            Capabilities: capabilities.entries.as_mut_ptr(),
+            CapabilityCount: capabilities.entries.len() as u32,
             Reserved: 0,
         };
-        Ok(Self {
-            _capabilities: capabilities,
+        SecurityCapabilities {
             raw,
-        })
+            _capabilities: capabilities,
+        }
     }
+}
 
+/// What process creation takes to put a child in an [`AppContainer`].
+pub(crate) struct SecurityCapabilities<'a> {
+    raw: SECURITY_CAPABILITIES,
+    _capabilities: Attributes<'a>,
+}
+
+impl SecurityCapabilities<'_> {
     pub(crate) fn as_mut_ptr(&mut self) -> *mut SECURITY_CAPABILITIES {
         &mut self.raw
     }
 }
 
-fn wide_null(value: &OsStr) -> Vec<u16> {
-    value.encode_wide().chain(std::iter::once(0)).collect()
+/// Delete the AppContainer profile of a namespace, and the directory
+/// `%LOCALAPPDATA%\Packages\<profile>` that its children kept state in.
+///
+/// `namespace` mirrors `SandboxConfig::windows_cache_namespace`. Let its
+/// children end first: Windows may leave part of a profile that is in use. A
+/// namespace without a profile is not an error.
+///
+/// The ACEs of a policy belong to its paths, not to a namespace, and stay.
+pub fn cleanup_namespace(namespace: Option<&str>) -> io::Result<()> {
+    let name = wide_null(&profile_name(namespace));
+    // SAFETY: `name` is nul-terminated.
+    hresult(unsafe { DeleteAppContainerProfile(name.as_ptr()) })
 }
 
-fn hresult_error(hr: i32) -> io::Error {
-    io::Error::from_raw_os_error(hresult_code(hr))
+/// Capabilities open what Windows keeps closed to an LPAC. These are for what
+/// ordinary programs take for granted.
+fn capabilities(network: NetworkPolicy, com: bool) -> io::Result<Vec<Sid>> {
+    let mut names = vec![
+        // Without it Winsock cannot load its protocol catalog (WSAStartup
+        // fails), which breaks Go binaries and libcurl users at startup even
+        // for pure file work.
+        "registryRead",
+        // Without it registering an ETW provider is access-denied, which
+        // PowerShell 7 does as it starts, and does not survive.
+        "lpacInstrumentation",
+    ];
+    if com {
+        names.push("lpacCom");
+    }
+    let mut well_known = Vec::new();
+    if network != NetworkPolicy::Deny {
+        // schannel TLS enumerates security packages (Chromium's network
+        // sandbox grants the same pair).
+        names.extend(["lpacCryptoServices", "lpacIdentityServices"]);
+        well_known.push(WinCapabilityInternetClientSid);
+    }
+    if network == NetworkPolicy::Full {
+        well_known.push(WinCapabilityInternetClientServerSid);
+    }
+
+    let names = names.iter().map(|name| Sid::capability(name.as_ref()));
+    names
+        .chain(well_known.into_iter().map(Sid::well_known))
+        .collect()
 }
 
-fn hresult_code(hr: i32) -> i32 {
-    hr & 0xffff
+/// Entries that point to SIDs, which they borrow.
+struct Attributes<'a> {
+    entries: Vec<SID_AND_ATTRIBUTES>,
+    _sids: PhantomData<&'a [Sid]>,
+}
+
+impl<'a> Attributes<'a> {
+    fn of(sids: &'a [Sid]) -> Self {
+        let entries = sids.iter().map(|sid| SID_AND_ATTRIBUTES {
+            Sid: sid.as_psid(),
+            Attributes: SE_GROUP_ENABLED,
+        });
+        Self {
+            entries: entries.collect(),
+            _sids: PhantomData,
+        }
+    }
+}
+
+fn package_sid(profile_name: &[u16]) -> io::Result<Sid> {
+    let mut raw = ptr::null_mut();
+    // SAFETY: `profile_name` is nul-terminated. On success the call allocates
+    // `raw`, which is copied before it is freed.
+    unsafe {
+        hresult(DeriveAppContainerSidFromAppContainerName(
+            profile_name.as_ptr(),
+            &mut raw,
+        ))?;
+        let sid = Sid::copied(raw);
+        FreeSid(raw);
+        sid
+    }
+}
+
+/// A readable start of the namespace, for whoever looks through
+/// `%LOCALAPPDATA%\Packages`, and a hash that tells apart namespaces that start
+/// the same.
+fn profile_name(namespace: Option<&str>) -> String {
+    let namespace = namespace
+        .filter(|namespace| !namespace.is_empty())
+        .unwrap_or(DEFAULT_NAMESPACE);
+    let readable: String = namespace
+        .chars()
+        .map(|ch| match ch {
+            '-' | '_' | '.' => ch,
+            _ if ch.is_ascii_alphanumeric() => ch,
+            _ => '-',
+        })
+        .take(20)
+        .collect();
+    format!("guardrail-{readable}-{:08x}", fnv1a(namespace.as_bytes()))
+}
+
+fn fnv1a(bytes: &[u8]) -> u32 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let hash = bytes.iter().fold(OFFSET, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(PRIME)
+    });
+    hash as u32
+}
+
+fn wide_null(value: &str) -> Vec<u16> {
+    OsStr::new(value).encode_wide().chain([0]).collect()
+}
+
+fn hresult(result: i32) -> io::Result<()> {
+    const CODE: i32 = 0xffff;
+    if result < 0 {
+        return Err(io::Error::from_raw_os_error(result & CODE));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -346,31 +219,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn deny_network_keeps_only_registry_read() {
-        let set = CapabilitySet::for_network(NetworkPolicy::Deny).expect("capabilities");
-        assert_eq!(set.len(), 1);
-        assert!(!set.as_ptr().is_null());
+    fn capabilities_follow_the_policy() {
+        let count = |network, com| capabilities(network, com).unwrap().len();
+
+        let denied = count(NetworkPolicy::Deny, false);
+        let outbound = count(NetworkPolicy::OutboundOnly, false);
+        assert!(denied < outbound);
+        assert!(outbound < count(NetworkPolicy::Full, false));
+        assert_eq!(count(NetworkPolicy::Deny, true), denied + 1);
     }
 
     #[test]
-    fn outbound_network_has_client_capability() {
-        let set = CapabilitySet::for_network(NetworkPolicy::OutboundOnly).expect("capabilities");
-        assert_eq!(set.len(), 4);
-        assert_eq!(set.attributes[0].Attributes, SE_GROUP_ENABLED);
-        assert!(!set.attributes[0].Sid.is_null());
-    }
-
-    #[test]
-    fn full_network_is_distinct_from_outbound() {
-        let set = CapabilitySet::for_network(NetworkPolicy::Full).expect("capabilities");
-        assert_eq!(set.len(), 5);
-    }
-
-    #[test]
-    fn sid_length_for_capability_is_nonzero() {
-        use windows_sys::Win32::Security::GetLengthSid;
-
-        let sid = Sid::well_known(WinCapabilityInternetClientSid).expect("sid");
-        assert!(unsafe { GetLengthSid(sid.as_psid()) } > 0);
+    fn a_namespace_names_one_profile() {
+        let long = "team alpha/sandbox:prod with extra text";
+        assert_eq!(profile_name(Some(long)), profile_name(Some(long)));
+        assert!(profile_name(Some(long)).starts_with("guardrail-team-alpha-sandbox-"));
+        assert_ne!(
+            profile_name(Some(long)),
+            profile_name(Some("team alpha/sandbox:prod with other text"))
+        );
+        assert_eq!(profile_name(None), profile_name(Some(DEFAULT_NAMESPACE)));
     }
 }
