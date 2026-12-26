@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use guardrail_core::{
     Backend, FsAccess, FsRight, NetworkPolicy, ResourceLimits, SandboxCommand, SandboxConfig,
-    UserNamespacePolicy,
+    StdioMode, UserNamespacePolicy,
 };
 use guardrail_windows::WindowsBackend;
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, HLOCAL, LocalFree};
@@ -22,11 +22,10 @@ use windows_sys::Win32::Security::Authorization::{
     SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACE_HEADER, CreateWellKnownSid, DACL_SECURITY_INFORMATION, EqualSid,
-    GetAce, GetLengthSid, GetSidIdentifierAuthority, GetSidSubAuthorityCount, GetTokenInformation,
-    INHERITED_ACE, PROTECTED_DACL_SECURITY_INFORMATION, PSID, TOKEN_APPCONTAINER_INFORMATION,
-    TOKEN_GROUPS, TOKEN_QUERY, TokenAppContainerSid, TokenRestrictedSids, WELL_KNOWN_SID_TYPE,
-    WinBuiltinAnyPackageSid, WinCapabilityInternetClientSid,
+    CreateWellKnownSid, DACL_SECURITY_INFORMATION, GetLengthSid, GetTokenInformation,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSID, TOKEN_APPCONTAINER_INFORMATION, TOKEN_QUERY,
+    TokenAppContainerSid, WELL_KNOWN_SID_TYPE, WinBuiltinAnyPackageSid,
+    WinCapabilityInternetClientSid,
 };
 use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_READ;
 use windows_sys::Win32::System::Threading::{
@@ -665,52 +664,6 @@ fn write_deny_blocks_delete_beneath_write_allow() {
 }
 
 #[test]
-fn aces_persist_after_drop_until_namespace_cleanup() {
-    let temp = TempPath::new();
-    fs::create_dir_all(temp.path()).expect("create temp dir");
-    let secret = temp.path().join("secret.txt");
-    let public = temp.path().join("public.txt");
-    fs::write(&secret, "secret").expect("write secret");
-    fs::write(&public, "public").expect("write public");
-
-    let mut config = builder_with_system_root();
-    config.fs.extend([
-        FsAccess::ReadAllow(probe_dir()),
-        FsAccess::ReadAllow(public.clone()),
-        FsAccess::ReadDeny(secret.clone()),
-    ]);
-    let backend = WindowsBackend::new(config.clone()).expect("backend");
-    let mut command = probe();
-    command.args = vec![
-        "delayed-read-file".into(),
-        "250".into(),
-        secret.clone().into(),
-    ];
-    let mut child = backend.spawn(command).expect("spawn");
-    let package_sid = appcontainer_sid(child.id());
-    let filesystem_sid = filesystem_restricting_sid(child.id());
-
-    assert!(dacl_has_explicit_sid(&public, package_sid.as_psid()));
-    assert!(dacl_has_explicit_sid(&secret, filesystem_sid.as_psid()));
-    assert!(!child.wait().expect("wait").success());
-    drop(child);
-    drop(backend);
-    // ACEs are persistent host state now: dropping the sandbox must NOT strip
-    // them (an app restart with unchanged rules reuses them without a
-    // tree-wide re-propagation).
-    assert!(dacl_has_explicit_sid(&public, package_sid.as_psid()));
-    assert!(dacl_has_explicit_sid(&secret, filesystem_sid.as_psid()));
-    // Explicit retirement removes everything.
-    guardrail_windows::cleanup_namespace(
-        config.windows_cache_namespace.as_deref(),
-        config.windows_manifest_dir.as_deref(),
-    )
-    .expect("cleanup namespace");
-    assert!(!dacl_has_explicit_sid(&public, package_sid.as_psid()));
-    assert!(!dacl_has_explicit_sid(&secret, filesystem_sid.as_psid()));
-}
-
-#[test]
 fn deny_tree_with_junction_is_rejected() {
     let tree = TempPath::new();
     let denied = tree.path().join("denied");
@@ -928,8 +881,7 @@ fn builder_with_system_root() -> SandboxConfig {
         linux_user_namespaces: UserNamespacePolicy::Deny,
         linux_audit_denials: false,
         windows_cache_namespace: Some(unique_namespace("policy")),
-        windows_manifest_dir: Some(std::env::temp_dir().join("guardrail-test-manifests")),
-        windows_acl_verification: guardrail_core::WindowsAclVerification::default(),
+        windows_com: false,
     }
 }
 
@@ -1054,59 +1006,6 @@ fn appcontainer_sid(pid: u32) -> OwnedSid {
     sid
 }
 
-fn filesystem_restricting_sid(pid: u32) -> OwnedSid {
-    let process = TestHandle::new(
-        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) },
-        "open probe process",
-    );
-    let mut token = ptr::null_mut();
-    let opened = unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut token) };
-    win32_bool(opened, "open probe token");
-    let token = TestHandle::new(token, "open probe token");
-
-    let mut groups_len = 0;
-    unsafe {
-        GetTokenInformation(
-            token.0,
-            TokenRestrictedSids,
-            ptr::null_mut(),
-            0,
-            &mut groups_len,
-        );
-    }
-    assert_ne!(groups_len, 0, "measure TokenRestrictedSids");
-    let mut groups_storage = vec![0usize; (groups_len as usize).div_ceil(mem::size_of::<usize>())];
-    let queried = unsafe {
-        GetTokenInformation(
-            token.0,
-            TokenRestrictedSids,
-            groups_storage.as_mut_ptr().cast(),
-            groups_len,
-            &mut groups_len,
-        )
-    };
-    win32_bool(queried, "query TokenRestrictedSids");
-    let groups = unsafe { &*groups_storage.as_ptr().cast::<TOKEN_GROUPS>() };
-    let restricted =
-        unsafe { std::slice::from_raw_parts(groups.Groups.as_ptr(), groups.GroupCount as usize) };
-    let filesystem_sid = restricted
-        .iter()
-        .map(|entry| entry.Sid)
-        .find(|sid| unsafe {
-            let authority = GetSidIdentifierAuthority(*sid);
-            let count = GetSidSubAuthorityCount(*sid);
-            !authority.is_null() && !count.is_null() && (*authority).Value == [0; 6] && *count == 4
-        })
-        .expect("filesystem restricting SID");
-
-    let sid_len = unsafe { GetLengthSid(filesystem_sid) };
-    let sid = OwnedSid::with_byte_len(sid_len);
-    let copied =
-        unsafe { windows_sys::Win32::Security::CopySid(sid_len, sid.as_psid(), filesystem_sid) };
-    win32_bool(copied, "copy filesystem restricting SID");
-    sid
-}
-
 fn well_known_sid(kind: WELL_KNOWN_SID_TYPE) -> OwnedSid {
     let mut len = 0;
     unsafe {
@@ -1223,57 +1122,6 @@ fn set_null_dacl(path: &Path) {
     win32_status(status, "set null DACL");
 }
 
-fn dacl_has_explicit_sid(path: &Path, sid: PSID) -> bool {
-    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
-    const ACCESS_DENIED_ACE_TYPE: u8 = 1;
-
-    let path_wide = wide_null(path.as_os_str());
-    let mut dacl = ptr::null_mut();
-    let mut descriptor = ptr::null_mut();
-    let captured = unsafe {
-        GetNamedSecurityInfoW(
-            path_wide.as_ptr(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            &mut dacl,
-            ptr::null_mut(),
-            &mut descriptor,
-        )
-    };
-    win32_status(captured, "capture DACL");
-
-    let found = if dacl.is_null() {
-        false
-    } else {
-        let count = unsafe { (*dacl).AceCount };
-        (0..u32::from(count)).any(|index| {
-            let mut ace = ptr::null_mut();
-            let got = unsafe { GetAce(dacl, index, &mut ace) };
-            win32_bool(got, "get ACE");
-            let header = unsafe { &*ace.cast::<ACE_HEADER>() };
-            if u32::from(header.AceFlags) & INHERITED_ACE != 0
-                || (header.AceType != ACCESS_ALLOWED_ACE_TYPE
-                    && header.AceType != ACCESS_DENIED_ACE_TYPE)
-            {
-                return false;
-            }
-            let ace_sid = unsafe {
-                ptr::addr_of!((*ace.cast::<ACCESS_ALLOWED_ACE>()).SidStart)
-                    .cast_mut()
-                    .cast()
-            };
-            unsafe { EqualSid(ace_sid, sid) != 0 }
-        })
-    };
-
-    unsafe {
-        LocalFree(descriptor.cast::<core::ffi::c_void>() as HLOCAL);
-    }
-    found
-}
-
 fn wide_null(value: &OsStr) -> Vec<u16> {
     value.encode_wide().chain(std::iter::once(0)).collect()
 }
@@ -1318,68 +1166,6 @@ impl Drop for TempPath {
 }
 
 #[test]
-fn unchanged_policy_reuses_persistent_aces_across_backend_rebuilds() {
-    let temp = TempPath::new();
-    fs::create_dir_all(temp.path()).expect("create temp dir");
-    let secret = temp.path().join("secret.txt");
-    let public = temp.path().join("public.txt");
-    fs::write(&secret, "secret").expect("write secret");
-    fs::write(&public, "public").expect("write public");
-
-    let mut config = builder_with_system_root();
-    config.fs.extend([
-        FsAccess::ReadAllow(probe_dir()),
-        FsAccess::ReadAllow(temp.path().to_path_buf()),
-        FsAccess::ReadDeny(secret.clone()),
-    ]);
-
-    // Every probe_file_allowed call builds a fresh backend; from the second
-    // call on, the namespace manifest exists and the unchanged policy takes
-    // the verify-only path over the persisted ACEs.
-    for _ in 0..2 {
-        assert!(probe_file_allowed(&config, "read-file", &public));
-        assert!(!probe_file_allowed(&config, "read-file", &secret));
-    }
-
-    guardrail_windows::cleanup_namespace(
-        config.windows_cache_namespace.as_deref(),
-        config.windows_manifest_dir.as_deref(),
-    )
-    .expect("cleanup namespace");
-}
-
-#[test]
-fn policy_change_applies_as_diff_between_runs() {
-    let temp = TempPath::new();
-    fs::create_dir_all(temp.path()).expect("create temp dir");
-    let secret = temp.path().join("secret.txt");
-    fs::write(&secret, "secret").expect("write secret");
-
-    let mut config = builder_with_system_root();
-    config.fs.extend([
-        FsAccess::ReadAllow(probe_dir()),
-        FsAccess::ReadAllow(temp.path().to_path_buf()),
-        FsAccess::ReadDeny(secret.clone()),
-    ]);
-    assert!(!probe_file_allowed(&config, "read-file", &secret));
-
-    // Same namespace, deny removed: the next build must diff the manifest,
-    // strip the stale deny ACE, and leave the file readable.
-    let mut relaxed = config.clone();
-    relaxed.fs.pop();
-    assert!(probe_file_allowed(&relaxed, "read-file", &secret));
-
-    // And tightening again re-adds only the deny.
-    assert!(!probe_file_allowed(&config, "read-file", &secret));
-
-    guardrail_windows::cleanup_namespace(
-        config.windows_cache_namespace.as_deref(),
-        config.windows_manifest_dir.as_deref(),
-    )
-    .expect("cleanup namespace");
-}
-
-#[test]
 fn replaced_deny_root_self_heals_on_next_run() {
     let temp = TempPath::new();
     fs::create_dir_all(temp.path()).expect("create temp dir");
@@ -1395,15 +1181,168 @@ fn replaced_deny_root_self_heals_on_next_run() {
     assert!(!probe_file_allowed(&config, "read-file", &secret));
 
     // An atomic-save-style replacement sheds the file's explicit deny ACE
-    // (the inherited parent allow still covers it). Default deny-roots
-    // verification must notice and rebuild before the next child runs.
+    // (the inherited parent allow still covers it). The next sandbox must
+    // notice and put it back.
     fs::remove_file(&secret).expect("remove secret");
     fs::write(&secret, "recreated secret").expect("recreate secret");
     assert!(!probe_file_allowed(&config, "read-file", &secret));
+}
 
-    guardrail_windows::cleanup_namespace(
-        config.windows_cache_namespace.as_deref(),
-        config.windows_manifest_dir.as_deref(),
-    )
-    .expect("cleanup namespace");
+#[test]
+fn sandboxes_of_one_namespace_each_have_the_access_of_their_own_policy() {
+    let temp = TempPath::new();
+    fs::create_dir_all(temp.path()).expect("create temp dir");
+    let public = temp.path().join("public.txt");
+    let secret = temp.path().join("secret.txt");
+    fs::write(&public, "public").expect("write public");
+    fs::write(&secret, "secret").expect("write secret");
+
+    let mut none = builder_with_system_root();
+    none.fs.push(FsAccess::ReadAllow(probe_dir()));
+    let mut all = none.clone();
+    all.fs.push(FsAccess::ReadAllow(temp.path().into()));
+    let mut some = all.clone();
+    some.fs.push(FsAccess::ReadDeny(secret.clone()));
+
+    let read = |backend: &WindowsBackend, path: &Path| {
+        let mut command = probe();
+        command.args = vec!["read-file".into(), path.into()];
+        let mut child = backend.spawn(command).expect("spawn");
+        child.wait().expect("wait").success()
+    };
+    let backends = [none, some, all].map(|config| WindowsBackend::new(config).expect("backend"));
+    assert_eq!(
+        backends
+            .each_ref()
+            .map(|backend| [&public, &secret].map(|path| read(backend, path))),
+        [[false, false], [true, false], [true, true]]
+    );
+}
+
+#[test]
+fn a_file_moved_in_from_elsewhere_can_be_read_by_the_next_sandbox() {
+    let [work, elsewhere] = [TempPath::new(), TempPath::new()];
+    for dir in [&work, &elsewhere] {
+        fs::create_dir_all(dir.path()).expect("create temp dir");
+    }
+    let mut config = builder_with_system_root();
+    config.fs.extend([
+        FsAccess::ReadAllow(probe_dir()),
+        FsAccess::ReadAllow(work.path().into()),
+        FsAccess::WriteAllow(work.path().into()),
+    ]);
+    WindowsBackend::new(config.clone()).expect("backend");
+
+    let from = elsewhere.path().join("file.txt");
+    let to = work.path().join("file.txt");
+    fs::write(&from, "guardrail").expect("write file");
+    fs::rename(from, &to).expect("move file");
+
+    assert!(probe_file_allowed(&config, "read-file", &to));
+}
+
+#[test]
+fn a_path_that_cannot_be_granted_is_reported_and_leaves_the_rest_alone() {
+    let system_file = system32().join("cmd.exe");
+    let mut config = builder_with_system_root();
+    config.fs.extend([
+        FsAccess::ReadAllow(probe_dir()),
+        FsAccess::WriteAllow(system_file.clone()),
+    ]);
+
+    let backend = WindowsBackend::new(config).expect("backend");
+    let ungranted: Vec<_> = backend.ungranted().iter().map(|(path, _)| path).collect();
+    assert_eq!(ungranted, [&system_file]);
+
+    let mut command = probe();
+    command.args = vec!["write-file".into(), system_file.into()];
+    let mut child = backend.spawn(command).expect("spawn");
+    assert_eq!(child.wait().expect("wait").code(), Some(3));
+}
+
+#[test]
+fn a_namespace_can_be_cleaned_up_and_used_again() {
+    let mut config = builder_with_system_root();
+    config.fs.push(FsAccess::ReadAllow(probe_dir()));
+    let namespace = config.windows_cache_namespace.clone();
+    let cleanup = || guardrail_windows::cleanup_namespace(namespace.as_deref());
+
+    cleanup().expect("clean up a namespace that has nothing");
+    for _ in 0..2 {
+        let mut command = probe();
+        command.args = vec!["stdin-echo".into()];
+        command.stdin = StdioMode::Null;
+        let mut child = spawn_child(&config, command);
+        assert!(child.wait().expect("wait").success());
+        cleanup().expect("clean up a namespace");
+    }
+}
+
+#[test]
+fn a_program_can_register_an_event_provider() {
+    assert!(probe_allowed(NetworkPolicy::Deny, false, "etw-register"));
+}
+
+#[test]
+fn com_is_there_for_who_asks() {
+    assert!(!probe_allowed(NetworkPolicy::Deny, false, "com-initialize"));
+    assert!(probe_allowed(NetworkPolicy::Deny, true, "com-initialize"));
+}
+
+#[test]
+fn a_networked_program_can_use_the_tls_of_windows() {
+    assert!(probe_allowed(
+        NetworkPolicy::OutboundOnly,
+        false,
+        "tls-credentials"
+    ));
+}
+
+#[test]
+fn powershell_starts_and_runs_a_command() {
+    let path = std::env::var_os("PATH").expect("PATH");
+    let Some(powershell) = std::env::split_paths(&path)
+        .map(|dir| dir.join("pwsh.exe"))
+        .find(|program| program.exists())
+    else {
+        eprintln!("skipping: PowerShell 7 is not installed");
+        return;
+    };
+    let mut config = builder_with_system_root();
+    let home = powershell.parent().expect("PowerShell has a directory");
+    config.fs.extend([
+        FsAccess::ReadAllow(home.into()),
+        FsAccess::ExecuteAllow(home.into()),
+    ]);
+
+    let mut command = SandboxCommand::new(powershell);
+    command.args = ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]
+        .map(Into::into)
+        .to_vec();
+    command.args.push("exit (6 * 7)".into());
+    command.stdin = StdioMode::Null;
+
+    let mut child = spawn_child(&config, command);
+    assert_eq!(child.wait().expect("wait").code(), Some(42));
+}
+
+/// Whether the probe's `operation` is allowed under a policy that says nothing
+/// of files.
+fn probe_allowed(network: NetworkPolicy, com: bool, operation: &str) -> bool {
+    let mut config = builder_with_system_root();
+    config.fs.push(FsAccess::ReadAllow(probe_dir()));
+    config.network = network;
+    config.windows_com = com;
+    let mut command = probe();
+    command.args = vec![operation.into()];
+    let mut child = spawn_child(&config, command);
+    match child.wait().expect("wait").code() {
+        Some(0) => true,
+        Some(3) => false,
+        code => panic!("{operation}: {code:?}"),
+    }
+}
+
+fn system32() -> PathBuf {
+    PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot")).join("System32")
 }

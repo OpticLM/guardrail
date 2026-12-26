@@ -200,16 +200,16 @@ pub struct SandboxOptions {
     /// including filesystem paths not listed in `fs`. Review profiles and their
     /// transitive imports, and keep them outside child-writable paths.
     pub darwin_sandbox_profiles: Option<Vec<String>>,
-    /// Windows-only AppContainer cache namespace; ignored on other platforms.
+    /// Windows-only name of the AppContainer profile the children run in;
+    /// ignored on other platforms. Children of one namespace share a profile
+    /// directory and see each other's named objects, whichever sandbox or
+    /// process started them.
     pub windows_cache_namespace: Option<String>,
-    /// Windows-only override for the directory holding per-namespace ACL
-    /// manifests (defaults to `%LOCALAPPDATA%\guardrail`); ignored on other
-    /// platforms.
-    pub windows_manifest_dir: Option<String>,
-    /// Windows-only startup ACL verification for an unchanged policy:
-    /// `"none"` | `"deny-roots"` (default) | `"all-roots"`; ignored on other
-    /// platforms.
-    pub windows_acl_verification: Option<String>,
+    /// Windows-only opt-in: let the children use COM; `false` if omitted,
+    /// ignored on other platforms. A child can then ask for services outside
+    /// the sandbox, each of which decides for itself whether it accepts a
+    /// caller from an AppContainer. `dotnet` does not start without it.
+    pub windows_com: Option<bool>,
 }
 
 /// One-shot sandbox policy + launch options. All fields optional; omitting
@@ -263,16 +263,16 @@ pub struct SpawnOptions {
     /// including filesystem paths not listed in `fs`. Review profiles and their
     /// transitive imports, and keep them outside child-writable paths.
     pub darwin_sandbox_profiles: Option<Vec<String>>,
-    /// Windows-only AppContainer cache namespace; ignored on other platforms.
+    /// Windows-only name of the AppContainer profile the children run in;
+    /// ignored on other platforms. Children of one namespace share a profile
+    /// directory and see each other's named objects, whichever sandbox or
+    /// process started them.
     pub windows_cache_namespace: Option<String>,
-    /// Windows-only override for the directory holding per-namespace ACL
-    /// manifests (defaults to `%LOCALAPPDATA%\guardrail`); ignored on other
-    /// platforms.
-    pub windows_manifest_dir: Option<String>,
-    /// Windows-only startup ACL verification for an unchanged policy:
-    /// `"none"` | `"deny-roots"` (default) | `"all-roots"`; ignored on other
-    /// platforms.
-    pub windows_acl_verification: Option<String>,
+    /// Windows-only opt-in: let the children use COM; `false` if omitted,
+    /// ignored on other platforms. A child can then ask for services outside
+    /// the sandbox, each of which decides for itself whether it accepts a
+    /// caller from an AppContainer. `dotnet` does not start without it.
+    pub windows_com: Option<bool>,
     /// Working directory for the child. Defaults to the parent's cwd.
     pub cwd: Option<String>,
     /// stdin disposition; `"inherit"` (default) shares the parent's stream,
@@ -391,20 +391,7 @@ fn build_config(opts: SandboxOptions) -> Result<SandboxConfig> {
         linux_audit_denials: opts.linux_audit_denials.unwrap_or(false),
         darwin_sandbox_profiles,
         windows_cache_namespace: opts.windows_cache_namespace,
-        windows_manifest_dir: opts.windows_manifest_dir.map(PathBuf::from),
-        windows_acl_verification: match opts.windows_acl_verification.as_deref() {
-            None | Some("deny-roots") => guardrail::WindowsAclVerification::DenyRoots,
-            Some("none") => guardrail::WindowsAclVerification::None,
-            Some("all-roots") => guardrail::WindowsAclVerification::AllRoots,
-            Some(other) => {
-                return Err(Error::new(
-                    Status::InvalidArg,
-                    format!(
-                        "invalid windowsAclVerification {other:?}: expected \"none\", \"deny-roots\", or \"all-roots\""
-                    ),
-                ));
-            }
-        },
+        windows_com: opts.windows_com.unwrap_or(false),
     })
 }
 
@@ -423,8 +410,7 @@ impl From<SpawnOptions> for (SandboxOptions, SandboxSpawnOptions) {
                 env: options.env,
                 darwin_sandbox_profiles: options.darwin_sandbox_profiles,
                 windows_cache_namespace: options.windows_cache_namespace,
-                windows_manifest_dir: options.windows_manifest_dir,
-                windows_acl_verification: options.windows_acl_verification,
+                windows_com: options.windows_com,
             },
             SandboxSpawnOptions {
                 cwd: options.cwd,
@@ -484,6 +470,34 @@ impl Sandbox {
             .map(Into::into)
             .map_err(to_napi_err)
     }
+
+    /// Windows only: the allowed paths that the child cannot reach all the
+    /// same, because this user may not change their permissions. Empty on other
+    /// platforms.
+    #[napi(getter)]
+    pub fn windows_ungranted(&self) -> Vec<UngrantedPath> {
+        #[cfg(windows)]
+        let ungranted = self
+            .backend
+            .ungranted()
+            .iter()
+            .map(|(path, err)| UngrantedPath {
+                path: path.to_string_lossy().into_owned(),
+                reason: err.to_string(),
+            });
+        #[cfg(not(windows))]
+        let ungranted = std::iter::empty();
+        ungranted.collect()
+    }
+}
+
+/// An allowed path that a Windows sandbox could not open to its children.
+#[napi(object)]
+pub struct UngrantedPath {
+    /// The path, as its rule has it.
+    pub path: String,
+    /// What Windows said.
+    pub reason: String,
 }
 
 pub struct BuiltSandbox {
@@ -550,27 +564,20 @@ pub fn windows_host_setup_configured() -> Result<bool> {
     ))
 }
 
-/// Windows only: retire a persistent cache namespace — remove every guardrail
-/// ACE its manifest records, delete its AppContainer profile, and delete its
-/// manifest directory. `namespace`/`manifestDir` mirror the
-/// `windowsCacheNamespace`/`windowsManifestDir` options. Fails while the
-/// namespace is active in any process. Throws on non-Windows platforms.
+/// Windows only: delete the AppContainer profile of a namespace, and the
+/// directory its children kept state in. `namespace` mirrors the
+/// `windowsCacheNamespace` option. Let its children end first. Throws on
+/// non-Windows platforms.
 #[napi]
-pub fn cleanup_windows_namespace(
-    namespace: Option<String>,
-    manifest_dir: Option<String>,
-) -> Result<()> {
+pub fn cleanup_windows_namespace(namespace: Option<String>) -> Result<()> {
     #[cfg(windows)]
     {
-        guardrail::cleanup_windows_namespace(
-            namespace.as_deref(),
-            manifest_dir.as_deref().map(std::path::Path::new),
-        )
-        .map_err(|err| Error::new(Status::GenericFailure, err.to_string()))
+        guardrail::cleanup_windows_namespace(namespace.as_deref())
+            .map_err(|err| Error::new(Status::GenericFailure, err.to_string()))
     }
     #[cfg(not(windows))]
     {
-        let _ = (namespace, manifest_dir);
+        let _ = namespace;
         Err(Error::new(
             Status::GenericFailure,
             "cleanupWindowsNamespace is Windows-only",

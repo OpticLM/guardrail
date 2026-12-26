@@ -59,7 +59,7 @@ use crate::dacl::{self, Ace, Dacl, Reach};
 use crate::sid::Sid;
 
 /// Least-Privileged AppContainer trustee (`ALL RESTRICTED APPLICATION PACKAGES`).
-const ALL_RESTRICTED_APPLICATION_PACKAGES: &str = "S-1-15-2-2";
+pub(crate) const ALL_RESTRICTED_APPLICATION_PACKAGES: &str = "S-1-15-2-2";
 /// Classic AppContainer trustee (`ALL APPLICATION PACKAGES`).
 const ALL_APPLICATION_PACKAGES: &str = "S-1-15-2-1";
 
@@ -170,8 +170,7 @@ pub fn system_traverse_grants_configured() -> io::Result<bool> {
 
 /// Remove the traverse grants [`configure_system_traverse_grants`] added on
 /// the system targets. Workspace-ancestor grants stamped during policy
-/// application are untouched; remove those per-namespace via
-/// `cleanup_namespace` policy retirement or manually. Requires elevation.
+/// application are untouched. Requires elevation.
 pub fn revert_system_traverse_grants() -> io::Result<()> {
     let traverse = [traverse_grant()?];
     system_traverse_targets()

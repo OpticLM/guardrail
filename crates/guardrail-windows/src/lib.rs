@@ -1,8 +1,8 @@
 //! Windows backend for `guardrail`.
 //!
 //! On Windows this crate launches children suspended, assigns them to a Job
-//! Object, places them in a cached AppContainer for filesystem/network
-//! confinement, and resumes them only after all policy is installed.
+//! Object, places them in an AppContainer for filesystem/network confinement,
+//! and resumes them only after all policy is installed.
 //!
 //! Standard handles cross the process boundary through an inert, permanently
 //! suspended helper process. Guardrail duplicates file, pipe, and device
@@ -21,7 +21,7 @@
 //! applies independently:
 //!
 //! * The child's token pairs the user's SIDs with the profile's package SID
-//!   (plus any capability SIDs), and a securable object — named pipe, event,
+//!   and its capability SIDs, and a securable object — named pipe, event,
 //!   mutex, section, ALPC port, another process — is only accessible when its
 //!   DACL grants access to both the user *and* the package or a capability.
 //!   Ordinary objects carry no such grant, so other processes' IPC objects
@@ -36,19 +36,24 @@
 //!
 //! * The child is a Less-Privileged AppContainer (LPAC), so grants to
 //!   `ALL APPLICATION PACKAGES` do not satisfy its AppContainer-side access
-//!   check. Network-enabled policies add the required `registryRead` and
-//!   network capability SIDs; any host object that explicitly grants one of
-//!   those capabilities can still be reached when the user side also passes.
-//! * AppContainer-side access checks do not honor deny ACEs. Guardrail therefore
-//!   adds private restricting SIDs to the child's conventional restricted-token
-//!   check. Filesystem allow rules grant the package SID, deny rules deny a
-//!   filesystem restricting SID, and an allow beneath a denied ancestor grants
-//!   the denied rights back to a separate re-allow SID on that root — explicit
-//!   ACEs precede inherited ACEs in the canonical DACL order, so the grant is
+//!   check. What Windows keeps closed to an LPAC takes a capability: every
+//!   child has `registryRead` (Winsock's catalog) and `lpacInstrumentation`
+//!   (registering an ETW provider, without which PowerShell 7 crashes as it
+//!   starts), network-enabled policies add `lpacCryptoServices`,
+//!   `lpacIdentityServices` and the network capabilities, and
+//!   `windows_com` adds `lpacCom`. Any host object that grants one of those
+//!   capabilities can be reached when the user side also passes.
+//! * AppContainer-side access checks do not honor deny ACEs, so allowing and
+//!   denying go through different SIDs. An allow rule grants a capability SID,
+//!   which the AppContainer-side check asks for. A deny rule denies a private
+//!   SID that the child's token has as a restricting SID, which the
+//!   conventional check asks for. An allow beneath a denied ancestor also grants
+//!   the denied rights back to a restricting SID of its own — explicit ACEs
+//!   precede inherited ACEs in the canonical DACL order, so the grant is
 //!   consumed before the ancestor's inherited deny is reached. Both checks must
-//!   pass, so the conventional deny vetoes package and capability grants.
-//!   Inheritable ACEs cover existing and future descendants of an existing
-//!   policy root that participate in inheritance.
+//!   pass, so a deny vetoes package and capability grants. Inheritable ACEs
+//!   cover existing and future descendants of an existing policy root that
+//!   participate in inheritance.
 //! * A deny directory is rejected if its existing tree contains a reparse
 //!   point, null DACL, or protected descendant DACL. This keeps inheritance
 //!   fail-closed without traversing a junction target or snapshotting host
@@ -63,22 +68,37 @@
 //!   grants also carry `FILE_READ_ATTRIBUTES` (file metadata, not content):
 //!   kernel32 file opens implicitly request it, so a write grant without it
 //!   could not open existing files at all.
-//! * Children sharing a cache namespace (`windows_cache_namespace`, same
-//!   filesystem policy) share one package SID and profile directory — across
-//!   processes, since profiles and restricting SIDs are derived
-//!   deterministically from the namespace — so they are not isolated from
-//!   each other. A file created under one namespace's policy carries that
-//!   namespace's package grants only, so a *different* namespace's children
-//!   cannot read it until its own policy root ACEs re-propagate over it.
-//! * Policy ACEs, the AppContainer profile, and the per-namespace manifest
-//!   (default `%LOCALAPPDATA%\guardrail\<namespace>`, override with
-//!   `windows_manifest_dir`) are persistent host state: nothing is removed
-//!   when a sandbox drops. The next run verifies an unchanged policy
-//!   (`windows_acl_verification`: none / deny roots [default] / all roots).
-//!   When the policy changed, or a check failed, each root whose ACEs are not
-//!   the ones it ought to have is written again, once however many rules name
-//!   it. [`cleanup_namespace`] retires a namespace explicitly. A namespace
-//!   active in another process only admits an identical filesystem policy.
+//! * Children sharing a namespace (`windows_cache_namespace`) share one package
+//!   SID and profile directory, also across processes, so they reach each
+//!   other's named objects and profile state. Their filesystem access stays
+//!   that of their own policies.
+//!
+//! # Policy ACEs
+//!
+//! The SID in an ACE of a rule is made from the rule: its effect, its rights,
+//! and its canonical path. A child has the access of a policy because its token
+//! has the SIDs of that policy's rules, and no others. So every sandbox with
+//! the same rule for a path shares one ACE there, whatever else is in its
+//! policy, and only the first one on a host writes it.
+//!
+//! * The first sandbox with a rule rewrites the DACLs of the whole tree beneath
+//!   its path. For 18,000 files that took 3 seconds, and 14 when Windows had
+//!   not read them since it started. A later sandbox finds the ACE there. If
+//!   writing was interrupted, the next one starts over.
+//! * A file that was moved or hard-linked into a tree keeps the DACL of where it
+//!   was, so building a sandbox walks the trees its policy lets the child write,
+//!   and those it denies, and brings such files under the rule. A sandbox that
+//!   is already built does not see them until another one is.
+//! * The same holds for a tree that is moved away: a sandbox with a rule for its
+//!   former path still reaches it where it is now.
+//! * ACEs are persistent host state and are never removed. They name SIDs that
+//!   no token has except those guardrail makes, and [`cleanup_namespace`] leaves
+//!   them alone, since other sandboxes may share them.
+//! * A path that Windows itself opens to every LPAC, such as `C:\Program Files`
+//!   and most of what is in it, gets no ACE for a read or execute rule.
+//! * An allowed path whose DACL this user may not change stays closed, and
+//!   [`WindowsBackend::ungranted`] names it. A deny rule that cannot be applied
+//!   is an error.
 //!
 //! # In-band denial contract
 //!
@@ -136,27 +156,31 @@
 //!
 //! # Known limitations for real workloads
 //!
-//! * System directories must not appear in `fs` rules: applying a rule
-//!   mutates the target's DACL (needs `WRITE_DAC`, propagates inheritable
-//!   ACEs over the subtree), which fails on protected system trees — and is
-//!   unnecessary, since AppContainers already reach `C:\Windows` etc. through
-//!   built-in `ALL [RESTRICTED] APPLICATION PACKAGES` ACEs.
-//! * Rule application rewrites DACLs across the whole granted tree the first
-//!   time a policy is applied (and when that tree's rules change). Granting a
-//!   large shared tree (a package store, another application's install root)
-//!   is slow and briefly perturbs concurrent access-checks on it; grant the
-//!   narrowest directory that works.
+//! * Some installers cut their directory in `C:\Program Files` off from the ACEs
+//!   that open it to every LPAC. The official one of Node.js does, and then only
+//!   an administrator can grant the directory.
+//! * Granting a large shared tree (a package store, another application's
+//!   install root) for the first time briefly perturbs concurrent access-checks
+//!   on it; grant the narrowest directory that works.
 //! * The spawn environment starts empty. AppContainer process creation itself
 //!   needs `SystemRoot`, `LOCALAPPDATA`, and `USERPROFILE` (missing them
-//!   fails with `ERROR_ENVVAR_NOT_FOUND`); tools typically also want `PATH`,
-//!   `TEMP`/`TMP`, and a `HOME` pointing somewhere readable.
-//! * msys2-runtime binaries (`sh.exe`, msys `pwd.exe`/`ls.exe` — the
-//!   `usr\bin` half of Git for Windows) fail to initialize (`0xC0000142`)
-//!   under AppContainer. `git.exe` itself (mingw) is unaffected; git features
-//!   that shell out to `sh.exe`, such as shell hooks, are not usable.
-//! * TLS via schannel needs the user certificate store readable
-//!   (`%APPDATA%\Microsoft\SystemCertificates`) in addition to the crypto
-//!   capabilities the network policies add.
+//!   fails with `ERROR_ENVVAR_NOT_FOUND`), and points `LOCALAPPDATA`, `TEMP`,
+//!   and `TMP` into the profile directory. Tools typically also want `PATH`,
+//!   `PATHEXT` (PowerShell finds no program without it), `SystemDrive`,
+//!   `ProgramFiles`, `ProgramData`, and a `USERPROFILE`, `APPDATA`, and `HOME`
+//!   they can write.
+//! * msys2-runtime binaries (`bash.exe`, `sh.exe`, `ls.exe` — the `usr\bin`
+//!   half of Git for Windows) fail to initialize (`0xC0000142`): the runtime
+//!   keeps its shared state in `\BaseNamedObjects\msys-2.0S5-…`, a directory an
+//!   AppContainer may not create. `git.exe` itself (mingw) is unaffected; git
+//!   features that shell out to `sh.exe`, such as shell hooks, are not usable.
+//! * TLS via schannel (`curl.exe`, PowerShell, .NET) needs a policy without deny
+//!   rules: a deny takes a restricted token, and schannel serves no caller that
+//!   has one (`SEC_E_NO_CREDENTIALS`). Programs that bring their own TLS, such as
+//!   `git.exe` with OpenSSL, Node.js, and Python, are unaffected.
+//! * The .NET SDK's `dotnet` command needs `windows_com`.
+//! * Directories that Python 3.12.4 and later make with `tempfile.mkdtemp` admit
+//!   only the user, not the AppContainer, so `pip install` and `venv` fail.
 //!
 //! # Program resolution
 //!
@@ -180,17 +204,15 @@
 mod acl;
 mod appcontainer;
 mod backend;
-mod cache;
 mod dacl;
 mod handle;
 mod host;
 mod job;
-mod manifest;
 mod process;
 mod sid;
 
+pub use appcontainer::cleanup_namespace;
 pub use backend::WindowsBackend;
-pub use cache::cleanup_namespace;
 pub use host::{
     configure_mount_point_manager_access, configure_null_device_write,
     configure_system_traverse_grants, mount_point_manager_access_configured,

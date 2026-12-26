@@ -20,7 +20,8 @@
 //! | `linux_user_namespaces` | Landlock namespace permission (ABI 12+), seccomp fallback (<12) + mount traps | ignored — no equivalent unprivileged facility | ignored — no equivalent unprivileged facility |
 //! | `linux_audit_denials` | opt-in Landlock/seccomp kernel logging | ignored | ignored |
 //! | `darwin_sandbox_profiles` | ignored | trusted `.sb` policy imports that can grant access absent from `fs`/`network` | ignored |
-//! | `windows_cache_namespace` | ignored | ignored | AppContainer/ACL cache key |
+//! | `windows_cache_namespace` | ignored | ignored | AppContainer profile |
+//! | `windows_com` | ignored | ignored | opt-in `lpacCom` capability |
 //!
 //! See each backend crate's documentation for the platform's exact semantics
 //! and limits.
@@ -42,8 +43,8 @@ pub use guardrail_macos::MacosBackend as PlatformBackend;
 pub use guardrail_windows::WindowsBackend as PlatformBackend;
 
 /// Windows host-grant and namespace helpers (`guardrail-windows` re-exports):
-/// device/ancestor grant checks for `guardrail-host-setup` state and explicit
-/// retirement of a persistent cache namespace.
+/// device/ancestor grant checks for `guardrail-host-setup` state, and deletion
+/// of a namespace's AppContainer profile.
 #[cfg(windows)]
 pub use guardrail_windows::{
     cleanup_namespace as cleanup_windows_namespace, mount_point_manager_access_configured,

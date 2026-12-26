@@ -1064,13 +1064,15 @@ policy and `network: 'outbound-only'` completed an HTTPS request to
 ## Windows Setup Guide
 
 This section is Windows-specific. It was tested on Windows 11 Pro 10.0.26200
-x64 with Node 26.1.0, Git for Windows 2.55.0.3, jj 0.43.0, and Go 1.26.5.
+x64 with Node 26.1.0, Git for Windows 2.55.0.3, jj 0.43.0, and Go 1.26.5, and
+on Windows Server 2025 (10.0.26100) x64, as a standard user, with PowerShell
+7.6.11, Git for Windows 2.56.1.2, and the .NET SDK 11.0.101.
 
-On Windows the child runs in a Less-Privileged AppContainer with a restricted
-token inside a Job Object. `fs` allow rules append additive, inheritable ACL
-grants for the sandbox's package SID to the paths you list; deny rules append
-deny ACEs checked by the restricted token. Everything else is denied by the
-AppContainer itself.
+On Windows the child runs in a Less-Privileged AppContainer inside a Job
+Object. `fs` allow rules append additive, inheritable ACL grants to the paths
+you list, for a capability that only children with that rule have; deny rules
+append deny ACEs checked by a restricted token. Everything else is denied by
+the AppContainer itself.
 
 ### One-Time Host Setup
 
@@ -1118,39 +1120,46 @@ All three grants widen what any AppContainer on the host can reach (NUL
 read/write, mount-point DOS-name queries, traverse/stat of the granted
 ancestors). None of them weakens guardrail's own policy checks.
 
-### Persistent ACL Cache
+### Persistent ACLs
 
-Windows policy application is persistent, cross-process state keyed by
-`windowsCacheNamespace` (default namespace when omitted):
+The permissions a policy puts on your directories are persistent host state,
+shared by every sandbox and process of this computer:
 
-- The AppContainer profile and guardrail's restricting SIDs are derived
-  deterministically from the namespace, and applied ACEs are **not** removed
-  when a sandbox or process exits.
-- A per-namespace manifest (default `%LOCALAPPDATA%\guardrail\<namespace>`,
-  overridable with `windowsManifestDir`) records the applied policy. The next
-  build with an unchanged policy verifies instead of re-propagating ACEs over
-  the tree (typically milliseconds instead of seconds). When the policy
-  changed or its ACEs were damaged, only the roots concerned are rewritten,
-  each of them once however many rules name it.
-- `windowsAclVerification` controls the unchanged-policy check: `"none"`,
-  `"deny-roots"` (default — re-checks the confidentiality-critical deny
-  roots, healing e.g. an atomic-save replacement of a denied file), or
-  `"all-roots"`.
-- Two processes may use the same namespace concurrently only with the same
-  filesystem policy; a conflicting policy fails while the namespace is active
-  elsewhere.
-- Retire a namespace you no longer use with
-  `cleanupWindowsNamespace(namespace?, manifestDir?)`: it removes the recorded
-  ACEs, the AppContainer profile, and the manifest. Nothing else removes
-  them.
+- Each rule has one entry in the permissions of its path, whichever sandbox it
+  came from. The first sandbox with a rule rewrites the permissions of the
+  whole tree beneath the path: for 18,000 files that took 3 seconds, and 14
+  when Windows had not read them since it started. Every later sandbox with
+  that rule finds the entry there, also when the rest of its policy is
+  different.
+- An entry opens nothing by itself. A child gets the access of its own
+  sandbox's rules, and none that another sandbox was given.
+- Entries are **not** removed when a sandbox or process exits.
+- A file that was moved or hard-linked into a directory (package managers do
+  that) keeps the permissions of where it was. `Sandbox.build` finds such files
+  in the directories its policy lets the child write, and those it denies, and
+  brings them under the rule. A sandbox that is already built does not see them
+  until another one is, so build a sandbox anew for each session rather than
+  keep one forever.
+- A directory that is moved away keeps its entries too: a sandbox with a rule
+  for its former path still reaches it where it is now.
+- Changing the permissions of a path takes its owner or an administrator. An
+  allowed path that this user may not change stays closed, the rest of the
+  policy holds, and `sandbox.windowsUngranted` lists the path with the reason.
+  A deny rule that cannot be applied fails the build.
+
+`windowsCacheNamespace` names the AppContainer profile the children run in.
+Children of one namespace share the profile's directory, where Windows points
+their `LOCALAPPDATA`, `TEMP`, and `TMP`, and see each other's named objects.
+`cleanupWindowsNamespace(namespace?)` deletes the profile and that directory
+once its children have ended.
 
 ### Baseline Policy
 
-Do **not** list system directories (`C:\Windows`, …) in `fs`: applying a rule
-rewrites the target tree's DACLs, which fails on protected system trees — and
-is unnecessary, because AppContainers already reach system binaries through
-built-in ACEs. Grant your workspace and the specific tool installations you
-need:
+Windows itself lets every AppContainer read and run what is in `C:\Windows` and
+in most of `C:\Program Files`, so neither needs a rule. Some installers close
+their directory in `C:\Program Files`: the official one of Node.js does, and
+then only an administrator can grant it. Grant your workspace and the specific
+tool installations you need:
 
 ```js
 import { mkdir } from 'node:fs/promises'
@@ -1170,14 +1179,14 @@ const env = {
   // with ERROR_ENVVAR_NOT_FOUND (203) without them.
   SystemRoot: process.env.SystemRoot,
   LOCALAPPDATA: process.env.LOCALAPPDATA,
-  USERPROFILE: process.env.USERPROFILE,
+  USERPROFILE: `${workRoot}\\home`,
 
-  TEMP: `${workRoot}\\tmp`,
-  TMP: `${workRoot}\\tmp`,
   // Point HOME inside the workspace so tools read/write their config there
   // instead of failing on the (denied) real profile.
   HOME: `${workRoot}\\home`,
   PATH: `${process.env.SystemRoot}\\System32`,
+  // PowerShell finds no program on PATH without it.
+  PATHEXT: process.env.PATHEXT,
 }
 ```
 
@@ -1192,13 +1201,10 @@ Notes:
   implicitly request it.
 - Rules follow last-rule-wins in array order, including re-allowing a child
   beneath a denied directory.
-- Granting a path rewrites DACLs across that whole tree, and again when its
-  rules change. Grant the narrowest directory that works —
-  never a large shared tree like a package-manager store root; the
-  propagation is slow and briefly perturbs concurrent access to that tree.
-- Files created under one `windowsCacheNamespace` carry that namespace's
-  package grants; a different namespace's children cannot read them until its
-  own root ACEs re-propagate.
+- Granting a path for the first time rewrites DACLs across that whole tree.
+  Grant the narrowest directory that works — never a large shared tree like a
+  package-manager store root; the propagation is slow and briefly perturbs
+  concurrent access to that tree.
 
 ### cmd
 
@@ -1215,6 +1221,32 @@ await sandbox.spawn('cmd', ['/c', 'findstr needle alpha.txt'], {
 
 Tested result: `findstr`, `dir`, `echo … > nul`, and a
 `echo … > a && ren a b && del b` one-liner completed successfully.
+
+### PowerShell 7
+
+PowerShell from its installer is in `C:\Program Files`, so it needs no rule. It
+runs programs such as `git` when `PATH` and `PATHEXT` are set:
+
+```js
+const pwsh = `${process.env.ProgramFiles}\\PowerShell\\7\\pwsh.exe`
+
+await sandbox.spawn(pwsh, ['-NoProfile', '-Command', 'Get-ChildItem'], {
+  cwd: workRoot,
+}).wait()
+```
+
+Tested result: commands, native programs, and `Invoke-WebRequest` (with
+`network: 'outbound-only'`) completed successfully.
+
+### .NET
+
+The .NET SDK's `dotnet` command does not start without COM, which
+`windowsCom: true` lets the child use. A child can then ask for services outside
+the sandbox, each of which decides for itself whether it accepts a caller from
+an AppContainer. Programs that were built with .NET, PowerShell among them, do
+not need it.
+
+Tested result: `dotnet new console` and `dotnet run` completed successfully.
 
 ### Git
 
@@ -1247,10 +1279,11 @@ Tested result: `git --version`, `git init`, and `git status` completed
 successfully.
 
 Limitation: binaries linked against the msys2 runtime — the `usr\bin` half of
-Git for Windows (`sh.exe`, msys `pwd.exe`, …) — fail to initialize
-(`0xC0000142`) under AppContainer. `git.exe` itself is a mingw binary and
-unaffected, but git features that shell out to `sh.exe`, such as shell hooks,
-do not work.
+Git for Windows (`bash.exe`, `sh.exe`, msys `pwd.exe`, …) — fail to initialize
+(`0xC0000142`) under AppContainer, which may not create the shared directory of
+that runtime. So Git Bash cannot run in a sandbox; use PowerShell or `cmd`.
+`git.exe` itself is a mingw binary and unaffected, but git features that shell
+out to `sh.exe`, such as shell hooks, do not work.
 
 ### jj
 
@@ -1313,10 +1346,13 @@ Tested result: `go version` and `go build` completed successfully.
 ### Known Limitations
 
 - msys2-runtime binaries fail to start (see the Git section).
-- TLS via schannel (curl, gh, anything using the Windows TLS stack) needs the
-  user certificate store readable —
-  `%APPDATA%\Microsoft\SystemCertificates` — in addition to the network
-  policy; this combination has not been verified green yet.
+- The TLS of Windows (schannel), which `curl.exe`, PowerShell, and .NET use,
+  serves no child of a policy with a deny rule: it fails with
+  `SEC_E_NO_CREDENTIALS`. Without a deny rule it works. Programs that bring
+  their own TLS, such as Node.js, Python, and `git.exe` with OpenSSL, are
+  unaffected.
+- Python 3.12.4 and later make temporary directories that admit only the user,
+  not the AppContainer, so `pip install` and `python -m venv` fail.
 - Standard streams are inherited by default. Set per-spawn `stdin`/`stdout`/
   `stderr` to `'pipe'` to expose Node `Writable`/`Readable` streams, or to
   `'ignore'` to connect the platform null device. `wait()` reports exit status
@@ -1509,7 +1545,8 @@ marked *ignored* is an honest no-op there.
 | `linuxUserNamespaces` | Landlock namespace permission on ABI 12+, seccomp fallback below ABI 12; mount machinery remains seccomp-trapped when denied. Set `'allow'` only when the child runs its own sandbox (Chromium/Electron, bubblewrap, rootless containers) | ignored — no equivalent unprivileged facility | ignored — no equivalent unprivileged facility |
 | `linuxAuditDenials` | opt-in: Landlock (ABI v7+) and seccomp record their own denials in the kernel audit log; guardrail does not read the records or install audit rules (see [Auditing Denials](#auditing-denials)) | ignored | ignored |
 | `darwinSandboxProfiles` | ignored | trusted `.sb` policy imports that can grant access absent from `fs`/`network` | ignored |
-| `windowsCacheNamespace` | ignored | ignored | AppContainer/ACL cache key |
+| `windowsCacheNamespace` | ignored | ignored | AppContainer profile the children run in |
+| `windowsCom` | ignored | ignored | opt-in: children may use COM (`lpacCom` capability) |
 
 Linux applies the following exact-runtime-ABI behavior:
 
@@ -1551,8 +1588,8 @@ user/group side and the package/capability side of the child's token; effective
 access is their intersection and remains subject to integrity level and other
 policy. Some system resources deliberately grant regular AppContainers access,
 often through `ALL APPLICATION PACKAGES`, so they remain potentially reachable.
-Children sharing one `windowsCacheNamespace` (and filesystem policy) share a
-package SID and are not isolated from each other.
+Children sharing one `windowsCacheNamespace` share a package SID, so their named
+objects and profile directory are not isolated from each other.
 
 ## API Notes
 
@@ -1605,13 +1642,11 @@ package SID and are not isolated from each other.
 - `linuxUnixSockets` is Linux-only and ignored on macOS and Windows. On Linux
   it is enforced only on Landlock ABI v9+ and ignored without path validation
   on older ABIs.
-- `windowsCacheNamespace` is Windows-only and ignored on Linux and macOS. On
-  Windows it keys persistent, cross-process ACL/profile state; see the
-  Persistent ACL Cache section. `windowsManifestDir` and
-  `windowsAclVerification` tune that mechanism and are equally Windows-only.
-- `windowsHostSetupConfigured()` and
-  `cleanupWindowsNamespace(namespace?, manifestDir?)` are Windows-only and
-  throw on other platforms.
+- `windowsCacheNamespace` and `windowsCom` are Windows-only and ignored on Linux
+  and macOS; see the [Windows Setup Guide](#windows-setup-guide).
+- `sandbox.windowsUngranted` is empty on Linux and macOS.
+- `windowsHostSetupConfigured()` and `cleanupWindowsNamespace(namespace?)` are
+  Windows-only and throw on other platforms.
 - `darwinSandboxProfiles` is macOS-only and ignored on Linux and Windows. On
   macOS, imports are trusted policy that can grant access absent from `fs` and
   `network`.

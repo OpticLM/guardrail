@@ -214,8 +214,7 @@ fn config_with_probe_grant() -> SandboxConfig {
         linux_user_namespaces: UserNamespacePolicy::Deny,
         linux_audit_denials: false,
         windows_cache_namespace: Some(unique_namespace("stdio")),
-        windows_manifest_dir: Some(std::env::temp_dir().join("guardrail-test-manifests")),
-        windows_acl_verification: guardrail_core::WindowsAclVerification::default(),
+        windows_com: false,
     }
 }
 

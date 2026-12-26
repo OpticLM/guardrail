@@ -97,6 +97,15 @@ export class Sandbox {
   explain(path: string, right: binding.FsRight): binding.FsExplanation {
     return this.#native.explain(path, right)
   }
+
+  /**
+   * Windows only: the allowed paths that the child cannot reach all the same,
+   * because this user may not change their permissions. Empty on other
+   * platforms.
+   */
+  get windowsUngranted(): binding.UngrantedPath[] {
+    return this.#native.windowsUngranted
+  }
 }
 
 /** Spawn `command` (with `args`) confined by one-shot `options`. */

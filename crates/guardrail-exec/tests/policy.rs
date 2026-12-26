@@ -4,10 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use guardrail::{
-    FsAccess, NetworkPolicy, ResourceLimits, SandboxConfig, UserNamespacePolicy,
-    WindowsAclVerification,
-};
+use guardrail::{FsAccess, NetworkPolicy, ResourceLimits, SandboxConfig, UserNamespacePolicy};
 
 #[test]
 fn a_full_policy_maps_onto_every_config_field() {
@@ -18,8 +15,7 @@ linux-user-namespaces = "allow"
 linux-audit-denials = true
 darwin-sandbox-profiles = ["/etc/guardrail/dev.sb"]
 windows-cache-namespace = "build"
-windows-manifest-dir = 'C:\ProgramData\guardrail'
-windows-acl-verification = "all-roots"
+windows-com = true
 
 [[fs]]
 read-allow = "/usr"
@@ -69,8 +65,7 @@ PATH = "/usr/bin"
         linux_audit_denials: true,
         darwin_sandbox_profiles: vec![PathBuf::from("/etc/guardrail/dev.sb")],
         windows_cache_namespace: Some("build".to_owned()),
-        windows_manifest_dir: Some(PathBuf::from(r"C:\ProgramData\guardrail")),
-        windows_acl_verification: WindowsAclVerification::AllRoots,
+        windows_com: true,
     };
 
     assert_eq!(toml::from_str::<SandboxConfig>(policy).unwrap(), expected);
@@ -101,16 +96,6 @@ fn every_enum_value_has_the_documented_spelling() {
         ["deny", "allow"]
             .map(|value| parse(format!("linux-user-namespaces = {value:?}")).linux_user_namespaces),
         [UserNamespacePolicy::Deny, UserNamespacePolicy::Allow],
-    );
-    assert_eq!(
-        ["none", "deny-roots", "all-roots"].map(|value| {
-            parse(format!("windows-acl-verification = {value:?}")).windows_acl_verification
-        }),
-        [
-            WindowsAclVerification::None,
-            WindowsAclVerification::DenyRoots,
-            WindowsAclVerification::AllRoots,
-        ],
     );
 }
 

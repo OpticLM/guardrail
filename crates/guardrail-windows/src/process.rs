@@ -10,21 +10,19 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, OwnedHandle, RawHandle};
 use std::path::Path;
 use std::process::{ChildStderr, ChildStdin, ChildStdout};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
 use std::{io, mem, ptr};
 
-use guardrail_core::{
-    Error, NetworkPolicy, Result, SandboxChild, SandboxCommand, StdioMode, WindowsChildStdio,
-};
+use guardrail_core::{Error, Result, SandboxChild, SandboxCommand, StdioMode, WindowsChildStdio};
 use windows_sys::Win32::Foundation::{
     DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED,
     GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::{
     CreateRestrictedToken, GetTokenInformation, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
-    TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_GROUPS, TOKEN_QUERY, TOKEN_USER, TokenGroups,
-    TokenUser,
+    TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_QUERY,
+    TOKEN_USER, TokenGroups, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_READ_ATTRIBUTES,
@@ -49,9 +47,10 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::System::WindowsProgramming::PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
 
-use crate::cache::{CachedAppContainer, raw_security_capabilities};
+use crate::appcontainer::AppContainer;
 use crate::handle::{bool_result, owned_handle_from_raw, resume_then_close_thread};
 use crate::job;
+use crate::sid::Sid;
 
 const SE_GROUP_INTEGRITY: u32 = 0x20;
 
@@ -59,8 +58,8 @@ pub(crate) fn launch(
     command: SandboxCommand,
     env: &BTreeMap<String, String>,
     job: OwnedHandle,
-    appcontainer: Arc<CachedAppContainer>,
-    network: NetworkPolicy,
+    appcontainer: &AppContainer,
+    restricting: &[Sid],
 ) -> Result<SandboxChild> {
     let mut command_line = command_line_block(&command.program, &command.args);
     let environment = environment_block(env);
@@ -104,7 +103,7 @@ pub(crate) fn launch(
     };
     // UpdateProcThreadAttribute retains these pointers until the attribute list
     // is destroyed, so every pointee must be declared before the list.
-    let mut security_capabilities = appcontainer.security_capabilities(network)?;
+    let mut security_capabilities = appcontainer.security_capabilities();
     let mut all_application_packages_policy =
         Box::new(PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT);
     let mut inheritable_handles: [HANDLE; 3] = [
@@ -116,7 +115,7 @@ pub(crate) fn launch(
     let mut attributes =
         AttributeList::new(4).map_err(|err| Error::confinement("appcontainer", err))?;
     attributes
-        .update_security_capabilities(raw_security_capabilities(&mut security_capabilities))
+        .update_security_capabilities(security_capabilities.as_mut_ptr())
         .map_err(|err| Error::confinement("appcontainer", err))?;
     attributes
         .opt_out_all_application_packages(all_application_packages_policy.as_mut())
@@ -132,8 +131,7 @@ pub(crate) fn launch(
         .map_err(|err| Error::confinement("handle broker", err))?;
     startup.lpAttributeList = attributes.as_mut_ptr();
     let restricted_token =
-        restricted_token(appcontainer.restricting_sid(), appcontainer.reallow_sid())
-            .map_err(|err| Error::confinement("restricted-token", err))?;
+        restricted_token(restricting).map_err(|err| Error::confinement("restricted-token", err))?;
 
     let mut process_info = PROCESS_INFORMATION::default();
 
@@ -200,7 +198,7 @@ pub(crate) fn launch(
     }
 
     let pid = process_info.dwProcessId;
-    let mut guards: Vec<Box<dyn Any + Send>> = vec![Box::new(appcontainer)];
+    let mut guards: Vec<Box<dyn Any + Send>> = Vec::new();
     if let Some(broker) = owned_broker {
         // A target inheriting a real console handle must keep its
         // launch-specific broker (and the broker's outer Job Object) alive.
@@ -209,9 +207,9 @@ pub(crate) fn launch(
     // SAFETY: the owned process handle, owned job handle, and pid all come
     // from the successful CreateProcessW + AssignProcessToJobObject sequence
     // above and are transferred into SandboxChild together with the parent
-    // pipe ends. The cleanup guards own AppContainer/ACL cleanup state and,
-    // when required, the launch-specific handle broker; all are dropped after
-    // the raw child and Job Object handles.
+    // pipe ends. The cleanup guard owns the launch-specific handle broker when
+    // one is required, and is dropped after the raw child and Job Object
+    // handles.
     Ok(unsafe {
         SandboxChild::from_windows_handles_with_guards(process, job, pid, parent_stdio, guards)
     })
@@ -728,118 +726,91 @@ fn anon_pipe(ours_readable: bool) -> io::Result<(OwnedHandle, OwnedHandle)> {
     }
 }
 
-fn restricted_token(
-    filesystem_sid: windows_sys::Win32::Security::PSID,
-    reallow_sid: windows_sys::Win32::Security::PSID,
-) -> io::Result<OwnedHandle> {
-    let mut current_token = ptr::null_mut();
-    let opened = unsafe {
-        OpenProcessToken(
+/// This process's token for a child, restricted to `guardrail`'s SIDs.
+///
+/// Without any it is left unrestricted: schannel serves no caller whose token is
+/// restricted (its package lacks `SECPKG_FLAG_RESTRICTED_TOKENS`), and TLS in
+/// curl, git, PowerShell, and .NET goes through schannel.
+fn restricted_token(guardrail: &[Sid]) -> io::Result<OwnedHandle> {
+    let mut current = ptr::null_mut();
+    // SAFETY: valid out-pointer; the handle is owned from here on.
+    let current = unsafe {
+        bool_result(OpenProcessToken(
             GetCurrentProcess(),
             TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY,
-            &mut current_token,
-        )
+            &mut current,
+        ))?;
+        owned_handle_from_raw(current)?
     };
-    bool_result(opened)?;
-    let current_token = unsafe { owned_handle_from_raw(current_token) }?;
 
-    let mut user_bytes = 0;
-    unsafe {
-        GetTokenInformation(
-            current_token.as_raw_handle(),
-            TokenUser,
-            ptr::null_mut(),
-            0,
-            &mut user_bytes,
-        );
-    }
-    if user_bytes == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut user_storage = vec![0usize; (user_bytes as usize).div_ceil(mem::size_of::<usize>())];
-    let queried = unsafe {
-        GetTokenInformation(
-            current_token.as_raw_handle(),
-            TokenUser,
-            user_storage.as_mut_ptr().cast(),
-            user_bytes,
-            &mut user_bytes,
+    let user_buffer = token_information(&current, TokenUser)?;
+    let groups_buffer = token_information(&current, TokenGroups)?;
+    // SAFETY: Windows filled each buffer with the structure that belongs to the
+    // class asked for. Both outlive their borrows.
+    let (user, groups) = unsafe {
+        let groups = &*groups_buffer.as_ptr().cast::<TOKEN_GROUPS>();
+        (
+            (*user_buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid,
+            std::slice::from_raw_parts(groups.Groups.as_ptr(), groups.GroupCount as usize),
         )
     };
-    bool_result(queried)?;
-    let user_sid = unsafe { (*user_storage.as_ptr().cast::<TOKEN_USER>()).User.Sid };
-
-    let mut group_bytes = 0;
-    unsafe {
-        GetTokenInformation(
-            current_token.as_raw_handle(),
-            TokenGroups,
-            ptr::null_mut(),
-            0,
-            &mut group_bytes,
-        );
-    }
-    if group_bytes == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut group_storage = vec![0usize; (group_bytes as usize).div_ceil(mem::size_of::<usize>())];
-    let queried = unsafe {
-        GetTokenInformation(
-            current_token.as_raw_handle(),
-            TokenGroups,
-            group_storage.as_mut_ptr().cast(),
-            group_bytes,
-            &mut group_bytes,
-        )
-    };
-    bool_result(queried)?;
-    let groups = unsafe { &*group_storage.as_ptr().cast::<TOKEN_GROUPS>() };
-    let groups =
-        unsafe { std::slice::from_raw_parts(groups.Groups.as_ptr(), groups.GroupCount as usize) };
 
     // Mirroring Chromium's USER_RESTRICTED_SAME_ACCESS level, copying the
     // source token's user and non-integrity group SIDs lets normal runtime
     // resources pass the second check. The extra guardrail SIDs add only a
     // deny-ACE veto and its explicit re-allow exception; neither can broaden
     // access because both checks must pass.
-    let mut restricting_sids = Vec::with_capacity(groups.len() + 3);
-    restricting_sids.push(SID_AND_ATTRIBUTES {
-        Sid: user_sid,
-        Attributes: 0,
-    });
-    restricting_sids.extend(
-        groups
+    let mut restricting = Vec::new();
+    if !guardrail.is_empty() {
+        let groups = groups
             .iter()
             .filter(|group| group.Attributes & SE_GROUP_INTEGRITY == 0)
-            .map(|group| SID_AND_ATTRIBUTES {
-                Sid: group.Sid,
-                Attributes: 0,
-            }),
-    );
-    restricting_sids.push(SID_AND_ATTRIBUTES {
-        Sid: filesystem_sid,
-        Attributes: 0,
-    });
-    restricting_sids.push(SID_AND_ATTRIBUTES {
-        Sid: reallow_sid,
-        Attributes: 0,
-    });
+            .map(|group| group.Sid);
+        let sids = [user]
+            .into_iter()
+            .chain(groups)
+            .chain(guardrail.iter().map(Sid::as_psid));
+        restricting.extend(sids.map(|sid| SID_AND_ATTRIBUTES {
+            Sid: sid,
+            Attributes: 0,
+        }));
+    }
+
     let mut token = ptr::null_mut();
-    let created = unsafe {
-        CreateRestrictedToken(
-            current_token.as_raw_handle(),
+    // SAFETY: `restricting` points to SIDs that outlive the call, and the new
+    // handle is owned from here on.
+    unsafe {
+        bool_result(CreateRestrictedToken(
+            current.as_raw_handle(),
             0,
             0,
             ptr::null(),
             0,
             ptr::null(),
-            restricting_sids.len() as u32,
-            restricting_sids.as_ptr(),
+            restricting.len() as u32,
+            restricting.as_ptr(),
             &mut token,
-        )
-    };
-    bool_result(created)?;
-    unsafe { owned_handle_from_raw(token) }
+        ))?;
+        owned_handle_from_raw(token)
+    }
+}
+
+/// What Windows says of `token` when asked for `class`, aligned for any of its
+/// structures.
+fn token_information(
+    token: &OwnedHandle,
+    class: TOKEN_INFORMATION_CLASS,
+) -> io::Result<Vec<usize>> {
+    let token = token.as_raw_handle();
+    let mut bytes = 0;
+    // SAFETY: without a buffer the call only reports the length it needs.
+    unsafe { GetTokenInformation(token, class, ptr::null_mut(), 0, &mut bytes) };
+    let mut buffer = vec![0usize; (bytes as usize).div_ceil(mem::size_of::<usize>())];
+    // SAFETY: `buffer` has the `bytes` the call asked for.
+    bool_result(unsafe {
+        GetTokenInformation(token, class, buffer.as_mut_ptr().cast(), bytes, &mut bytes)
+    })?;
+    Ok(buffer)
 }
 
 struct AttributeList {
