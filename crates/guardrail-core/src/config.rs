@@ -60,6 +60,8 @@ pub struct ResourceLimits {
 ///     darwin_sandbox_profiles: vec![],
 ///     windows_cache_namespace: None,
 ///     windows_com: false,
+///     windows_instrumentation: false,
+///     windows_skip_ungranted: false,
 /// };
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -166,6 +168,20 @@ pub struct SandboxConfig {
     /// from an AppContainer. The .NET SDK's `dotnet` command does not start
     /// without it.
     pub windows_com: bool,
+    /// Windows-only: let the children register as sources of event tracing
+    /// (ETW). Non-Windows backends ignore this field.
+    ///
+    /// PowerShell 7 does so as it starts, and crashes when it cannot. What a
+    /// child reports can be read by whoever may trace on the machine.
+    pub windows_instrumentation: bool,
+    /// Windows-only: build the sandbox without the allow rules that cannot be
+    /// granted. Non-Windows backends ignore this field.
+    ///
+    /// Granting a path changes its permissions, which only its owner or an
+    /// administrator can do, so that by default an allow rule for a path of
+    /// someone else is an error. A deny rule that cannot be applied is one
+    /// always.
+    pub windows_skip_ungranted: bool,
 }
 
 impl SandboxConfig {

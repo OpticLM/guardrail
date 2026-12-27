@@ -1,301 +1,278 @@
-//! One-time host configuration for device objects a sandboxed child needs
-//! (`\Device\Null`, `\Device\MountPointManager`).
+//! What every sandbox needs of the machine, whatever its policy: access to
+//! objects that only an administrator can grant.
 //!
-//! A guardrail child is **both** a restricted-token process and an AppContainer,
-//! so an access check on any object must pass three gates: the normal enabled
-//! SIDs, the token's *restricting* SIDs, and the AppContainer package/capability
-//! check. The null device's default DACL satisfies none of the sandbox-relevant
-//! ones:
+//! * `NUL`, whose DACL names no package, so that a sandbox cannot open it.
+//! * The mount-point manager, which `GetFinalPathNameByHandleW` asks for the
+//!   letter of a drive. Its DACL names no package either.
+//! * The roots of fixed drives and the directory of the users' profiles. Tools
+//!   look at every directory above the one they work in.
+//! * Directories in `C:\Program Files` that every user can read and run, but
+//!   whose installer cut them off from the ACE that opens the rest of
+//!   `C:\Program Files` to an LPAC.
 //!
-//! * It grants no AppContainer package SID at all, so the AppContainer gate
-//!   fails even for reads. A Less-Privileged AppContainer (LPAC), which this
-//!   backend uses, is satisfied by `ALL RESTRICTED APPLICATION PACKAGES`
-//!   (S-1-15-2-2); a classic AppContainer by `ALL APPLICATION PACKAGES`
-//!   (S-1-15-2-1). Granting both keeps the device reachable under either.
-//! * Its only write grant is to `Everyone` (S-1-1-0), which is a normal enabled
-//!   group but not a restricting SID, so the restricted gate denies writes.
-//!   `Authenticated Users` (S-1-5-11) *is* a restricting SID (it rides in every
-//!   child token's groups) and already holds read, so adding write to it opens
-//!   the restricted gate for writes without a token change.
-//!
-//! Writing to `NUL` discards the data, so these grants carry no real risk, but
-//! changing the device DACL needs `WRITE_DAC` and therefore elevation. The
-//! driver recreates the security descriptor on every boot, so this must be
-//! re-applied at each startup (a boot-start service is the intended host).
-//! [`null_device_write_configured`] reports whether the grant is present.
-//!
-//! The mount-point manager (`\Device\MountPointManager`) has the same shape of
-//! problem: `GetFinalPathNameByHandleW` with `VOLUME_NAME_DOS` (the flavor
-//! behind `std::fs::canonicalize`, git's and jj's cwd resolution) queries it,
-//! and its default DACL (`FILE_EXECUTE` to `Everyone` and even to
-//! `RESTRICTED`, but no package SID) fails the AppContainer gate. Granting
-//! `FILE_EXECUTE` to the two package trustees mirrors the OS's own
-//! restricted-token accommodation.
-//!
-//! Finally, many tools stat or traverse every **ancestor** of their working
-//! directory (git repo discovery walks to the root; `cmd`'s `dir`/`del` touch
-//! the volume root), and directories outside guardrail's granted trees carry
-//! no package ACEs. Sticky, **non-inheritable** traverse grants
-//! ([`TRAVERSE_MASK`]: execute/traverse + read-attributes + read-control +
-//! synchronize — no listing, no data access) to
-//! `ALL RESTRICTED APPLICATION PACKAGES` fix this. The backend stamps them
-//! best-effort on the user-owned ancestors of every allow root at policy
-//! application; [`configure_system_traverse_grants`] (elevated, one-time —
-//! NTFS ACEs persist across reboots) covers what unprivileged code cannot:
-//! fixed-drive roots and the user-profile parent (e.g. `C:\Users`).
+//! The grants name a capability that every token guardrail makes has, and no
+//! other. Those on devices are gone at the next boot, because their drivers make
+//! the objects anew.
 
 #![cfg(windows)]
 
-use std::io;
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
+use std::{fs, io, ptr, slice};
 
-use windows_sys::Win32::Security::WinAuthenticatedUserSid;
+use windows_sys::Win32::Security::{WinAuthenticatedUserSid, WinBuiltinUsersSid, WinWorldSid};
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, READ_CONTROL,
-    SYNCHRONIZE,
+    FILE_EXECUTE, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    FILE_READ_ATTRIBUTES, GetDriveTypeW, GetLogicalDriveStringsW, READ_CONTROL, SYNCHRONIZE,
 };
+use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
+use windows_sys::Win32::UI::Shell::{
+    FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, FOLDERID_UserProfiles, SHGetKnownFolderPath,
+};
+use windows_sys::core::GUID;
 
 use crate::dacl::{self, Ace, Dacl, Reach};
 use crate::sid::Sid;
+use crate::tree::at;
 
-/// Least-Privileged AppContainer trustee (`ALL RESTRICTED APPLICATION PACKAGES`).
+/// `ALL RESTRICTED APPLICATION PACKAGES`, which every LPAC is.
 pub(crate) const ALL_RESTRICTED_APPLICATION_PACKAGES: &str = "S-1-15-2-2";
-/// Classic AppContainer trustee (`ALL APPLICATION PACKAGES`).
-const ALL_APPLICATION_PACKAGES: &str = "S-1-15-2-1";
 
-/// AppContainer-gate mask for `NUL`: full generic read+write. Opening `NUL`
-/// with `GENERIC_READ`/`GENERIC_WRITE` also requests `SYNCHRONIZE` and
-/// `READ_CONTROL`, and the AppContainer gate accumulates access only from ACEs
-/// matching the package SID, so the app-package grant must carry those bits
-/// too — the generic masks include them.
-const APP_PACKAGE_MASK: u32 = FILE_GENERIC_READ | FILE_GENERIC_WRITE;
-/// Restricted-gate mask for `NUL`: full generic write (includes `SYNCHRONIZE`
-/// and `READ_CONTROL`). The device's default DACL already grants
-/// `Authenticated Users` generic read, which covers the read path's restricted
-/// gate.
-const AUTH_USERS_MASK: u32 = FILE_GENERIC_WRITE;
-/// Mount-point-manager mask. The DACL check needs `FILE_EXECUTE` (the default
-/// DACL grants `Everyone` exactly that bit), but the API's internal device
-/// open also requests `SYNCHRONIZE` (and `CreateFileW`-style opens add
-/// `FILE_READ_ATTRIBUTES` + `READ_CONTROL`); a normal token gets those
-/// implicitly, while each sandbox gate accumulates access only from its own
-/// ACEs, so the package grant must carry them explicitly. None of these bits
-/// permits mutating mount points.
-const MOUNTMGR_MASK: u32 = FILE_EXECUTE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
-/// Ancestor-directory mask: traverse + stat, nothing more. `FILE_EXECUTE` is
-/// directory traversal; `FILE_READ_ATTRIBUTES` lets `stat`-style calls see the
-/// directory; `READ_CONTROL` + `SYNCHRONIZE` are the bits `CreateFileW`-style
-/// opens request implicitly. Deliberately excludes `FILE_LIST_DIRECTORY`, so a
-/// grant on e.g. `C:\Users` does not let sandboxed children enumerate other
-/// users' profile names.
-const TRAVERSE_MASK: u32 = FILE_EXECUTE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
+/// To pass through a directory or a device and see its attributes. The last two
+/// are asked for by every `CreateFileW`, and the check of an AppContainer allows
+/// nothing that no ACE names.
+const TRAVERSE: u32 = FILE_EXECUTE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
+const RUN: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
 
-const NULL_DEVICE: &str = r"\\.\NUL";
-const MOUNT_POINT_MANAGER: &str = r"\\.\MountPointManager";
+/// How far down in `C:\Program Files` programs are: `<vendor>\<program>`.
+const PROGRAM_DEPTH: usize = 2;
 
-/// Grant the null device the access a sandboxed child needs:
+/// Grant what every sandbox needs of the machine. Needs elevation.
 ///
-/// * `ALL RESTRICTED APPLICATION PACKAGES` and `ALL APPLICATION PACKAGES` —
-///   read+write, to pass the AppContainer gate under LPAC or classic mode;
-/// * `Authenticated Users` — write, to pass the restricted-token gate (read is
-///   already granted by the device's default DACL).
-///
-/// Requires `WRITE_DAC` on `\Device\Null`, i.e. an elevated process; without it
-/// the call fails with an access-denied error.
-pub fn configure_null_device_write() -> io::Result<()> {
-    grant(Path::new(NULL_DEVICE), &null_device_grants()?)
-}
-
-/// Whether the null device already carries every grant
-/// [`configure_null_device_write`] applies. Runs unprivileged.
-pub fn null_device_write_configured() -> io::Result<bool> {
-    granted(Path::new(NULL_DEVICE), &null_device_grants()?)
-}
-
-/// Remove the bits [`configure_null_device_write`] added. Requires elevation.
-pub fn revert_null_device_write() -> io::Result<()> {
-    revoke(Path::new(NULL_DEVICE), &null_device_grants()?)
-}
-
-/// Grant AppContainer package trustees `FILE_EXECUTE` on the mount-point
-/// manager so `GetFinalPathNameByHandleW(VOLUME_NAME_DOS)` — and with it
-/// `std::fs::canonicalize`, git's and jj's cwd resolution — works inside the
-/// sandbox. Requires elevation; the DACL resets on reboot like `NUL`'s.
-pub fn configure_mount_point_manager_access() -> io::Result<()> {
-    grant(
-        Path::new(MOUNT_POINT_MANAGER),
-        &mount_point_manager_grants()?,
-    )
-}
-
-/// Whether the mount-point manager already carries every grant
-/// [`configure_mount_point_manager_access`] applies. Runs unprivileged.
-pub fn mount_point_manager_access_configured() -> io::Result<bool> {
-    granted(
-        Path::new(MOUNT_POINT_MANAGER),
-        &mount_point_manager_grants()?,
-    )
-}
-
-/// Remove the bits [`configure_mount_point_manager_access`] added. Requires
-/// elevation.
-pub fn revert_mount_point_manager_access() -> io::Result<()> {
-    revoke(
-        Path::new(MOUNT_POINT_MANAGER),
-        &mount_point_manager_grants()?,
-    )
-}
-
-/// Stamp the traverse grant on the directories unprivileged code cannot reach:
-/// every fixed-drive root plus the parent of the current user's profile
-/// directory (typically `C:\Users`). One elevated run; NTFS ACEs persist
-/// across reboots, unlike the device grants.
-pub fn configure_system_traverse_grants() -> io::Result<()> {
-    system_traverse_targets()
-        .iter()
-        .try_for_each(|path| grant_traverse(path))
-}
-
-/// Whether every [`configure_system_traverse_grants`] target already carries
-/// the traverse grant. Runs unprivileged.
-pub fn system_traverse_grants_configured() -> io::Result<bool> {
-    let traverse = [traverse_grant()?];
-    for path in system_traverse_targets() {
-        if !granted(&path, &traverse)? {
-            return Ok(false);
+/// A directory of a program that not even an administrator may change is left as
+/// it is.
+pub fn apply_host_setup() -> io::Result<()> {
+    for (path, ace) in required()? {
+        grant(&path, &ace).map_err(|err| at(&path, err))?;
+    }
+    for program in programs()? {
+        if closed_to_sandboxes(&program).unwrap_or(false) {
+            #[expect(
+                clippy::unused_result_ok,
+                reason = "not even an administrator may change every program"
+            )]
+            grant(&program, &Ace::new(every_sandbox()?, RUN, Reach::Subtree)).ok();
         }
     }
-    Ok(true)
+    Ok(())
 }
 
-/// Remove the traverse grants [`configure_system_traverse_grants`] added on
-/// the system targets. Workspace-ancestor grants stamped during policy
-/// application are untouched. Requires elevation.
-pub fn revert_system_traverse_grants() -> io::Result<()> {
-    let traverse = [traverse_grant()?];
-    system_traverse_targets()
-        .iter()
-        .try_for_each(|path| revoke(path, &traverse))
+/// Take away what [`apply_host_setup`] granted. Needs elevation.
+pub fn revert_host_setup() -> io::Result<()> {
+    for (path, _) in required()? {
+        revoke(&path).map_err(|err| at(&path, err))?;
+    }
+    for program in programs()? {
+        #[expect(
+            clippy::unused_result_ok,
+            reason = "where nothing could be granted, nothing is to be taken away"
+        )]
+        revoke(&program).ok();
+    }
+    Ok(())
 }
 
-/// Add the sticky traverse grant to `path`. Needs `WRITE_DAC` on it — i.e. the
-/// caller must own it or be elevated.
-pub(crate) fn grant_traverse(path: &Path) -> io::Result<()> {
-    grant(path, &[traverse_grant()?])
+/// The devices and directories that lack what [`apply_host_setup`] grants them,
+/// directories of programs aside: those matter only to who runs the program.
+pub fn missing_host_setup() -> io::Result<Vec<PathBuf>> {
+    let mut missing = Vec::new();
+    for (path, ace) in required()? {
+        if !granted(&path, &ace).map_err(|err| at(&path, err))? {
+            missing.push(path);
+        }
+    }
+    Ok(missing)
 }
 
-/// Whether the object at `path` itself allows everything in `grants`.
-fn granted(path: &Path, grants: &[Ace]) -> io::Result<bool> {
-    let aces = Dacl::read(path)?.explicit()?;
-    Ok(grants.iter().all(|grant| {
-        aces.iter()
-            .any(|ace| !ace.deny && ace.sid == grant.sid && ace.mask & grant.mask == grant.mask)
-    }))
+/// The SID that every token guardrail makes has.
+pub(crate) fn every_sandbox() -> io::Result<Sid> {
+    Sid::own("every sandbox".as_ref())
 }
 
-/// Merge `grants` into the DACL at `path`, unless it has them all.
-fn grant(path: &Path, grants: &[Ace]) -> io::Result<()> {
-    if granted(path, grants)? {
+/// What lets every sandbox pass through a directory, but not list it.
+pub(crate) fn traverse() -> io::Result<Ace> {
+    Ok(Ace::new(every_sandbox()?, TRAVERSE, Reach::Object))
+}
+
+/// Whether the object at `path` itself has `ace`.
+pub(crate) fn granted(path: &Path, ace: &Ace) -> io::Result<bool> {
+    let explicit = Dacl::read(path)?.explicit()?;
+    Ok(explicit.iter().any(|other| other.is(ace)))
+}
+
+/// Add `ace` to the DACL at `path`, unless it has it.
+pub(crate) fn grant(path: &Path, ace: &Ace) -> io::Result<()> {
+    if granted(path, ace)? {
         return Ok(());
     }
-    dacl::revise(path, Reach::Object, &[], grants)
+    dacl::revise(path, |_| true, slice::from_ref(ace))
 }
 
-/// The inverse of [`grant`]: an ACE that had other rights before (e.g.
-/// Authenticated Users' default read on `NUL`) keeps them.
-fn revoke(path: &Path, grants: &[Ace]) -> io::Result<()> {
-    dacl::revise(path, Reach::Object, grants, &[])
+fn revoke(path: &Path) -> io::Result<()> {
+    let sandbox = every_sandbox()?;
+    let explicit = Dacl::read(path)?.explicit()?;
+    if explicit.iter().all(|ace| ace.sid != sandbox) {
+        return Ok(());
+    }
+    dacl::revise(path, |ace| ace.sid != sandbox, &[])
 }
 
-fn null_device_grants() -> io::Result<[Ace; 3]> {
-    Ok([
-        Ace::allow(
-            Sid::parse(ALL_RESTRICTED_APPLICATION_PACKAGES)?,
-            APP_PACKAGE_MASK,
-        ),
-        Ace::allow(Sid::parse(ALL_APPLICATION_PACKAGES)?, APP_PACKAGE_MASK),
-        Ace::allow(Sid::well_known(WinAuthenticatedUserSid)?, AUTH_USERS_MASK),
-    ])
-}
-
-fn mount_point_manager_grants() -> io::Result<[Ace; 2]> {
-    Ok([
-        Ace::allow(
-            Sid::parse(ALL_RESTRICTED_APPLICATION_PACKAGES)?,
-            MOUNTMGR_MASK,
-        ),
-        Ace::allow(Sid::parse(ALL_APPLICATION_PACKAGES)?, MOUNTMGR_MASK),
-    ])
-}
-
-fn traverse_grant() -> io::Result<Ace> {
-    Ok(Ace::allow(
-        Sid::parse(ALL_RESTRICTED_APPLICATION_PACKAGES)?,
-        TRAVERSE_MASK,
-    ))
-}
-
-fn system_traverse_targets() -> Vec<PathBuf> {
-    let mut targets = fixed_drive_roots();
+/// The objects whose lack every sandbox feels, and what to grant on each.
+fn required() -> io::Result<Vec<(PathBuf, Ace)>> {
+    let on = |path: &str, mask| {
+        io::Result::Ok((
+            PathBuf::from(path),
+            Ace::new(every_sandbox()?, mask, Reach::Object),
+        ))
+    };
+    let mut required = vec![
+        on(r"\\.\NUL", FILE_GENERIC_READ | FILE_GENERIC_WRITE)?,
+        on(r"\\.\MountPointManager", TRAVERSE)?,
+    ];
+    let mut directories = fixed_drives()?;
     // A FAT volume reports no DACL, and drops one that is written to it.
-    targets.retain(|root| !Dacl::read(root).is_ok_and(|dacl| dacl.is_null()));
-    if let Some(profile_parent) = std::env::var_os("USERPROFILE")
-        .map(PathBuf::from)
-        .and_then(|profile| profile.parent().map(Path::to_path_buf))
-    {
-        if !targets.contains(&profile_parent) {
-            targets.push(profile_parent);
-        }
-    }
-    targets
+    directories.retain(|root| !Dacl::read(root).is_ok_and(|dacl| dacl.is_null()));
+    directories.push(known_folder(&FOLDERID_UserProfiles)?);
+    let traverse = traverse()?;
+    required.extend(directories.into_iter().map(|path| (path, traverse.clone())));
+    Ok(required)
 }
 
-fn fixed_drive_roots() -> Vec<PathBuf> {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetLogicalDriveStringsW(nbufferlength: u32, lpbuffer: *mut u16) -> u32;
-        fn GetDriveTypeW(lprootpathname: *const u16) -> u32;
-    }
-    const DRIVE_FIXED: u32 = 3;
+/// Whether every user can read and run what is in the directory `program`, now
+/// and later, but no sandbox can.
+fn closed_to_sandboxes(program: &Path) -> io::Result<bool> {
+    let dacl = Dacl::read(program)?;
+    let open_to = |sids: &[Sid]| {
+        let (here, beneath) = dacl.rights(sids)?;
+        io::Result::Ok(here & beneath & RUN == RUN)
+    };
+    let users = [WinBuiltinUsersSid, WinAuthenticatedUserSid, WinWorldSid];
+    let users = users.map(Sid::well_known).into_iter();
+    Ok(open_to(&users.collect::<io::Result<Vec<_>>>()?)?
+        && !open_to(&[Sid::parse(ALL_RESTRICTED_APPLICATION_PACKAGES)?])?)
+}
 
-    let mut buffer = [0u16; 512];
-    // SAFETY: `buffer` holds `buffer.len()` u16s; the call writes a
-    // nul-separated, double-nul-terminated list of root paths into it.
-    let len = unsafe { GetLogicalDriveStringsW(buffer.len() as u32, buffer.as_mut_ptr()) };
-    let mut roots = Vec::new();
-    if len == 0 || len as usize > buffer.len() {
-        return roots;
+/// The directories that programs are installed in.
+fn programs() -> io::Result<Vec<PathBuf>> {
+    let mut level = Vec::new();
+    for folder in [FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86] {
+        level.push(known_folder(&folder)?);
     }
-    for root in buffer[..len as usize].split(|&unit| unit == 0) {
-        if root.is_empty() {
-            continue;
-        }
-        let mut with_nul = root.to_vec();
-        with_nul.push(0);
-        // SAFETY: `with_nul` is a nul-terminated UTF-16 root path.
-        if unsafe { GetDriveTypeW(with_nul.as_ptr()) } == DRIVE_FIXED {
-            roots.push(PathBuf::from(String::from_utf16_lossy(root)));
-        }
+    let mut programs = Vec::new();
+    for _ in 0..PROGRAM_DEPTH {
+        let entries = level.iter().filter_map(|dir| fs::read_dir(dir).ok());
+        level = entries
+            .flat_map(|entries| entries.flatten())
+            // A junction is not a directory here.
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .map(|entry| entry.path())
+            .collect();
+        programs.extend(level.iter().cloned());
     }
-    roots
+    Ok(programs)
+}
+
+fn fixed_drives() -> io::Result<Vec<PathBuf>> {
+    /// 26 times `C:\` and a nul, and one more nul.
+    const LENGTH: usize = 26 * 4 + 1;
+
+    let mut roots = [0u16; LENGTH];
+    // SAFETY: `roots` has the stated length.
+    let length = unsafe { GetLogicalDriveStringsW(LENGTH as u32, roots.as_mut_ptr()) };
+    let roots = match length {
+        0 => return Err(io::Error::last_os_error()),
+        length => roots.get(..length as usize).unwrap_or_default(),
+    };
+    Ok(roots
+        .split_inclusive(|unit| *unit == 0)
+        // SAFETY: each ends in the nul it was split at.
+        .filter(|root| unsafe { GetDriveTypeW(root.as_ptr()) } == DRIVE_FIXED)
+        .filter_map(|root| root.split_last())
+        .map(|(_, root)| PathBuf::from(OsString::from_wide(root)))
+        .collect())
+}
+
+/// Asks the shell rather than the environment, which an elevated process takes
+/// in part from variables that the unelevated user can set.
+#[doc(hidden)]
+pub fn known_folder(id: &GUID) -> io::Result<PathBuf> {
+    let mut path = ptr::null_mut();
+    // SAFETY: `id` and `path` outlive the call; a null token means the calling
+    // user.
+    let result = unsafe { SHGetKnownFolderPath(id, 0, ptr::null_mut(), &mut path) };
+    let folder = if result == 0 {
+        // SAFETY: on success `path` is a nul-terminated UTF-16 string.
+        let units = unsafe {
+            let len = (0..).take_while(|&at| *path.add(at) != 0).count();
+            slice::from_raw_parts(path, len)
+        };
+        Ok(PathBuf::from(OsString::from_wide(units)))
+    } else {
+        Err(io::Error::from_raw_os_error(result))
+    };
+    // SAFETY: the caller frees `path` whether or not the call succeeded.
+    unsafe { CoTaskMemFree(path.cast()) };
+    folder
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dacl::tests::temp_dir;
+    use crate::dacl::sddl_ace;
+    use crate::dacl::tests::{put, state, temp_dir};
 
     #[test]
-    fn a_traverse_grant_is_seen_and_given_once() {
+    fn a_grant_is_seen_given_once_and_taken_away() {
         let dir = temp_dir("traverse");
-        let traverse = [traverse_grant().unwrap()];
+        let before = state(&dir);
+        let traverse = traverse().unwrap();
 
         assert!(!granted(&dir, &traverse).unwrap());
         for _ in 0..2 {
-            grant_traverse(&dir).unwrap();
+            grant(&dir, &traverse).unwrap();
             assert!(granted(&dir, &traverse).unwrap());
-            assert_eq!(Dacl::read(&dir).unwrap().explicit().unwrap(), traverse);
         }
+        assert_eq!(state(&dir).0.len(), before.0.len() + 1);
+        revoke(&dir).unwrap();
+        assert_eq!(state(&dir), before);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_program_is_opened_that_every_user_but_no_sandbox_can_run() {
+        let dir = temp_dir("program");
+        let closed = |aces: &[&str]| {
+            let owner = "D:(A;OICI;FA;;;OW)";
+            let aces = aces.iter().chain([&owner]);
+            put(
+                &dir,
+                &aces.map(|ace| sddl_ace(ace).unwrap()).collect::<Vec<_>>(),
+            );
+            closed_to_sandboxes(&dir).unwrap()
+        };
+
+        // As the installer of Node.js leaves it, and as `C:\Program Files` is.
+        assert!(closed(&["D:(A;OICI;0x1200a9;;;AU)"]));
+        assert!(!closed(&[
+            "D:(A;OICI;0x1200a9;;;BU)",
+            "D:(A;OICI;0x1200a9;;;S-1-15-2-2)"
+        ]));
+        assert!(!closed(&["D:(A;OICI;0x1200a9;;;BA)"]));
+        // As `C:\Program Files\WindowsApps` is.
+        assert!(!closed(&["D:(A;;0x1200a9;;;BU)"]));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

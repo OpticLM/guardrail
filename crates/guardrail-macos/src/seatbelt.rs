@@ -287,6 +287,8 @@ mod tests {
             linux_audit_denials: false,
             windows_cache_namespace: None,
             windows_com: false,
+            windows_instrumentation: false,
+            windows_skip_ungranted: false,
         };
         let profile = resolve(&config).unwrap();
 
@@ -320,6 +322,8 @@ mod tests {
             linux_audit_denials: false,
             windows_cache_namespace: None,
             windows_com: false,
+            windows_instrumentation: false,
+            windows_skip_ungranted: false,
         };
 
         let err = resolve(&config).unwrap_err();
@@ -353,6 +357,8 @@ mod tests {
             linux_audit_denials: false,
             windows_cache_namespace: None,
             windows_com: false,
+            windows_instrumentation: false,
+            windows_skip_ungranted: false,
         };
         let err = resolve(&config).unwrap_err();
 

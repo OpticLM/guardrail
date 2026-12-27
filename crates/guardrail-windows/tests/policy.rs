@@ -67,14 +67,10 @@ fn default_network_deny_still_launches_process_in_appcontainer() {
 
 #[test]
 fn sandboxed_process_can_write_nul_when_host_configured() {
-    // The null-device write grant is host-wide state applied by an elevated
-    // `guardrail-host-setup` run and reset on reboot. When it is absent this
-    // test cannot exercise the path (and cannot install it without elevation),
-    // so it reports that instead of failing.
-    if !guardrail_windows::null_device_write_configured().expect("query null-device DACL") {
-        eprintln!(
-            "skipping: null-device write grant absent; run `guardrail-host-setup` elevated first"
-        );
+    // The grant takes elevation, and is gone at the next boot.
+    let missing = guardrail_windows::missing_host_setup().expect("look at the host setup");
+    if missing.contains(&PathBuf::from(r"\\.\NUL")) {
+        eprintln!("skipping: run `guardrail-host-setup --install` elevated first");
         return;
     }
 
@@ -264,25 +260,24 @@ fn lpac_removes_all_packages_but_keeps_package_and_capability_allows() {
 }
 
 #[test]
-fn filesystem_deny_vetoes_capability_allow() {
+fn a_denied_path_that_windows_opens_to_the_sandbox_is_rejected() {
     let temp = TempPath::new();
     fs::create_dir_all(temp.path()).expect("create temp dir");
-    let capability_grant = temp.path().join("capability.txt");
-    fs::write(&capability_grant, "guardrail").expect("write capability file");
+    let open = temp.path().join("open.txt");
+    fs::write(&open, "guardrail").expect("write file");
     let capability_sid = well_known_sid(WinCapabilityInternetClientSid);
-    install_explicit_read_aces(
-        &capability_grant,
-        &[(capability_sid.as_psid(), GRANT_ACCESS)],
-    );
+    install_explicit_read_aces(&open, &[(capability_sid.as_psid(), GRANT_ACCESS)]);
 
     let mut config = builder_with_system_root();
-    config.network = NetworkPolicy::OutboundOnly;
     config.fs.extend([
         FsAccess::ReadAllow(probe_dir()),
-        FsAccess::ReadDeny(capability_grant.clone()),
+        FsAccess::ReadDeny(temp.path().into()),
     ]);
+    assert!(!probe_file_allowed(&config, "read-file", &open));
 
-    assert!(!probe_file_allowed(&config, "read-file", &capability_grant));
+    config.network = NetworkPolicy::OutboundOnly;
+    let err = refusal(config);
+    assert!(err.contains("open.txt") && err.contains("open to every sandbox"));
 }
 
 #[test]
@@ -664,53 +659,61 @@ fn write_deny_blocks_delete_beneath_write_allow() {
 }
 
 #[test]
-fn deny_tree_with_junction_is_rejected() {
-    let tree = TempPath::new();
-    let denied = tree.path().join("denied");
-    fs::create_dir_all(&denied).expect("create denied dir");
-    let outside = TempPath::new();
-    fs::create_dir_all(outside.path()).expect("create junction target");
-    let junction = denied.join("junction");
-    let linked = Command::new("cmd")
-        .args(["/C", "mklink", "/J"])
-        .arg(&junction)
-        .arg(outside.path())
-        .status()
-        .expect("run mklink");
-    assert!(linked.success(), "create directory junction");
+fn a_rule_ends_where_a_junction_leads_out() {
+    let [open, denied, elsewhere] = [TempPath::new(), TempPath::new(), TempPath::new()];
+    for dir in [&open, &denied, &elsewhere] {
+        fs::create_dir_all(dir.path()).expect("create temp dir");
+        fs::write(dir.path().join("file.txt"), "guardrail").expect("write file");
+    }
+    let link = |from: &TempPath, to: &TempPath| {
+        let junction = from.path().join("junction");
+        let linked = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([&junction, to.path()])
+            .status()
+            .expect("run mklink");
+        assert!(linked.success(), "create directory junction");
+        junction.join("file.txt")
+    };
+    let into_elsewhere = link(&open, &elsewhere);
+    let into_open = link(&denied, &open);
 
     let mut config = builder_with_system_root();
-    config
-        .fs
-        .extend([FsAccess::ReadAllow(probe_dir()), FsAccess::ReadDeny(denied)]);
-    let err = match WindowsBackend::new(config) {
-        Ok(_) => panic!("deny tree containing a junction must be rejected"),
-        Err(err) => err,
-    };
-    assert!(err.to_string().contains("reparse point"));
-    fs::remove_dir(&junction).expect("remove directory junction");
+    config.fs.extend([
+        FsAccess::ReadAllow(probe_dir()),
+        FsAccess::ReadAllow(open.path().into()),
+        FsAccess::ReadDeny(denied.path().into()),
+    ]);
+    let read = |path: &Path| probe_file_allowed(&config, "read-file", path);
+
+    assert!(!read(&elsewhere.path().join("file.txt")));
+    assert!(!read(&into_elsewhere));
+    assert!(read(&open.path().join("file.txt")));
+    assert!(!read(&denied.path().join("file.txt")));
+    assert!(read(&into_open));
 }
 
 #[test]
-fn deny_tree_with_protected_descendant_is_rejected() {
+fn a_denied_file_that_inherits_nothing_is_closed() {
     let temp = TempPath::new();
-    let child = temp.path().join("protected.txt");
-    fs::create_dir_all(temp.path()).expect("create temp dir");
-    fs::write(&child, "protected").expect("write protected child");
-    protect_dacl(&child);
+    let denied = temp.path().join("denied");
+    let protected = denied.join("protected.txt");
+    fs::create_dir_all(&denied).expect("create denied dir");
+    fs::write(&protected, "protected").expect("write protected file");
 
     let mut config = builder_with_system_root();
-    config.fs.push(FsAccess::ReadDeny(temp.path().into()));
-    let err = match WindowsBackend::new(config) {
-        Ok(_) => panic!("deny tree containing a protected DACL must be rejected"),
-        Err(err) => err,
-    };
-
-    assert!(err.to_string().contains("protected DACL"));
+    config.fs.extend([
+        FsAccess::ReadAllow(probe_dir()),
+        FsAccess::ReadAllow(temp.path().into()),
+    ]);
+    assert!(probe_file_allowed(&config, "read-file", &protected));
+    protect_dacl(&protected);
+    config.fs.push(FsAccess::ReadDeny(denied));
+    assert!(!probe_file_allowed(&config, "read-file", &protected));
 }
 
 #[test]
-fn deny_tree_with_null_dacl_descendant_is_rejected() {
+fn a_denied_file_without_a_dacl_is_rejected() {
     let temp = TempPath::new();
     let child = temp.path().join("null-dacl.txt");
     fs::create_dir_all(temp.path()).expect("create temp dir");
@@ -719,12 +722,47 @@ fn deny_tree_with_null_dacl_descendant_is_rejected() {
 
     let mut config = builder_with_system_root();
     config.fs.push(FsAccess::ReadDeny(temp.path().into()));
-    let err = match WindowsBackend::new(config) {
-        Ok(_) => panic!("deny tree containing a null DACL must be rejected"),
-        Err(err) => err,
+    assert!(refusal(config).contains("null-dacl.txt: a denied path without a DACL"));
+}
+
+#[test]
+fn a_denial_stays_with_what_the_child_renames() {
+    let temp = TempPath::new();
+    let [before, after] = ["before", "after"].map(|name| temp.path().join(name));
+    let secret = before.join("secret");
+    fs::create_dir_all(&secret).expect("create denied dir");
+    fs::write(secret.join("file.txt"), "secret").expect("write secret");
+
+    let mut config = builder_with_system_root();
+    config.fs.extend([
+        FsAccess::ReadAllow(probe_dir()),
+        FsAccess::ReadAllow(temp.path().into()),
+        FsAccess::WriteAllow(temp.path().into()),
+        FsAccess::ReadDeny(secret.clone()),
+        FsAccess::WriteDeny(secret),
+    ]);
+    let backend = WindowsBackend::new(config).expect("backend");
+    let probe_allowed = |args: [&OsStr; 3]| {
+        let mut command = probe();
+        command.args = args.map(Into::into).to_vec();
+        let mut child = backend.spawn(command).expect("spawn");
+        child.wait().expect("wait").success()
     };
 
-    assert!(err.to_string().contains("null DACL"));
+    assert!(probe_allowed([
+        "rename-file".as_ref(),
+        before.as_ref(),
+        after.as_ref()
+    ]));
+    let file = after.join("secret/file.txt");
+    assert!(file.exists());
+    for operation in ["read-file", "write-file", "delete-file"] {
+        assert!(!probe_allowed([
+            operation.as_ref(),
+            file.as_ref(),
+            "".as_ref()
+        ]));
+    }
 }
 
 #[test]
@@ -882,6 +920,16 @@ fn builder_with_system_root() -> SandboxConfig {
         linux_audit_denials: false,
         windows_cache_namespace: Some(unique_namespace("policy")),
         windows_com: false,
+        windows_instrumentation: false,
+        windows_skip_ungranted: false,
+    }
+}
+
+/// Why no sandbox can be built from `config`.
+fn refusal(config: SandboxConfig) -> String {
+    match WindowsBackend::new(config) {
+        Ok(_) => panic!("the policy cannot be enforced"),
+        Err(err) => err.to_string(),
     }
 }
 
@@ -1180,9 +1228,9 @@ fn replaced_deny_root_self_heals_on_next_run() {
     ]);
     assert!(!probe_file_allowed(&config, "read-file", &secret));
 
-    // An atomic-save-style replacement sheds the file's explicit deny ACE
-    // (the inherited parent allow still covers it). The next sandbox must
-    // notice and put it back.
+    // An atomic-save-style replacement sheds the mark of the file (the inherited
+    // parent allow still covers it). The next sandbox must notice and put it
+    // back.
     fs::remove_file(&secret).expect("remove secret");
     fs::write(&secret, "recreated secret").expect("recreate secret");
     assert!(!probe_file_allowed(&config, "read-file", &secret));
@@ -1242,14 +1290,16 @@ fn a_file_moved_in_from_elsewhere_can_be_read_by_the_next_sandbox() {
 }
 
 #[test]
-fn a_path_that_cannot_be_granted_is_reported_and_leaves_the_rest_alone() {
+fn a_path_that_cannot_be_granted_is_an_error_unless_it_may_be_skipped() {
     let system_file = system32().join("cmd.exe");
     let mut config = builder_with_system_root();
     config.fs.extend([
         FsAccess::ReadAllow(probe_dir()),
         FsAccess::WriteAllow(system_file.clone()),
     ]);
+    assert!(refusal(config.clone()).contains("cmd.exe"));
 
+    config.windows_skip_ungranted = true;
     let backend = WindowsBackend::new(config).expect("backend");
     let ungranted: Vec<_> = backend.ungranted().iter().map(|(path, _)| path).collect();
     assert_eq!(ungranted, [&system_file]);
@@ -1279,23 +1329,34 @@ fn a_namespace_can_be_cleaned_up_and_used_again() {
 }
 
 #[test]
-fn a_program_can_register_an_event_provider() {
-    assert!(probe_allowed(NetworkPolicy::Deny, false, "etw-register"));
+fn com_and_event_tracing_are_there_for_who_asks() {
+    let mut config = builder_with_system_root();
+    config.fs.push(FsAccess::ReadAllow(probe_dir()));
+    let operations = ["com-initialize", "etw-register"];
+
+    for asked in [false, true] {
+        config.windows_com = asked;
+        config.windows_instrumentation = asked;
+        for operation in operations {
+            assert_eq!(probe_allowed(&config, operation), asked, "{operation}");
+        }
+    }
 }
 
 #[test]
-fn com_is_there_for_who_asks() {
-    assert!(!probe_allowed(NetworkPolicy::Deny, false, "com-initialize"));
-    assert!(probe_allowed(NetworkPolicy::Deny, true, "com-initialize"));
-}
+fn a_networked_program_can_use_the_tls_of_windows_whatever_is_denied() {
+    let temp = TempPath::new();
+    let secret = temp.path().join("secret");
+    fs::create_dir_all(&secret).expect("create denied dir");
+    let mut config = builder_with_system_root();
+    config.fs.extend([
+        FsAccess::ReadAllow(probe_dir()),
+        FsAccess::ReadAllow(temp.path().into()),
+        FsAccess::ReadDeny(secret),
+    ]);
+    config.network = NetworkPolicy::OutboundOnly;
 
-#[test]
-fn a_networked_program_can_use_the_tls_of_windows() {
-    assert!(probe_allowed(
-        NetworkPolicy::OutboundOnly,
-        false,
-        "tls-credentials"
-    ));
+    assert!(probe_allowed(&config, "tls-credentials"));
 }
 
 #[test]
@@ -1309,6 +1370,7 @@ fn powershell_starts_and_runs_a_command() {
         return;
     };
     let mut config = builder_with_system_root();
+    config.windows_instrumentation = true;
     let home = powershell.parent().expect("PowerShell has a directory");
     config.fs.extend([
         FsAccess::ReadAllow(home.into()),
@@ -1326,16 +1388,11 @@ fn powershell_starts_and_runs_a_command() {
     assert_eq!(child.wait().expect("wait").code(), Some(42));
 }
 
-/// Whether the probe's `operation` is allowed under a policy that says nothing
-/// of files.
-fn probe_allowed(network: NetworkPolicy, com: bool, operation: &str) -> bool {
-    let mut config = builder_with_system_root();
-    config.fs.push(FsAccess::ReadAllow(probe_dir()));
-    config.network = network;
-    config.windows_com = com;
+/// Whether the probe's `operation`, which takes no operand, is allowed.
+fn probe_allowed(config: &SandboxConfig, operation: &str) -> bool {
     let mut command = probe();
     command.args = vec![operation.into()];
-    let mut child = spawn_child(&config, command);
+    let mut child = spawn_child(config, command);
     match child.wait().expect("wait").code() {
         Some(0) => true,
         Some(3) => false,

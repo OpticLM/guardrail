@@ -17,8 +17,8 @@ export declare class Sandbox {
   /** Explain which filesystem rule decides `right` at `path`. */
   explain(path: string, right: FsRight): FsExplanation
   /**
-   * Windows only: the allowed paths that the child cannot reach all the
-   * same, because this user may not change their permissions. Empty on other
+   * Windows only: the allowed paths that `windowsSkipUngranted` passed by,
+   * because this user may not change their permissions. Empty on other
    * platforms.
    */
   get windowsUngranted(): Array<UngrantedPath>
@@ -85,6 +85,14 @@ export declare class SandboxChild {
  * non-Windows platforms.
  */
 export declare function cleanupWindowsNamespace(namespace?: string | undefined | null): void
+
+/**
+ * Windows only: remove everything guardrail has left on the host for this
+ * user: what policies put on their paths, and the AppContainer profile of every
+ * namespace. Let every sandbox end first. Takes about as long as it took to
+ * grant the paths. Throws on non-Windows platforms.
+ */
+export declare function cleanupWindowsUser(): void
 
 /** The result of awaiting a child's exit. */
 export interface ExitResult {
@@ -228,6 +236,18 @@ export interface SandboxOptions {
    * caller from an AppContainer. `dotnet` does not start without it.
    */
   windowsCom?: boolean
+  /**
+   * Windows-only opt-in: let the children register as sources of event
+   * tracing (ETW); `false` if omitted, ignored on other platforms.
+   * PowerShell 7 does so as it starts, and crashes when it cannot.
+   */
+  windowsInstrumentation?: boolean
+  /**
+   * Windows-only opt-in: build the sandbox without the allow rules that
+   * cannot be granted, and name their paths in `windowsUngranted`; `false`
+   * if omitted, which makes them an error. Ignored on other platforms.
+   */
+  windowsSkipUngranted?: boolean
 }
 
 /** Per-spawn launch options for a reusable [`Sandbox`]. */
@@ -341,6 +361,18 @@ export interface SpawnOptions {
    * caller from an AppContainer. `dotnet` does not start without it.
    */
   windowsCom?: boolean
+  /**
+   * Windows-only opt-in: let the children register as sources of event
+   * tracing (ETW); `false` if omitted, ignored on other platforms.
+   * PowerShell 7 does so as it starts, and crashes when it cannot.
+   */
+  windowsInstrumentation?: boolean
+  /**
+   * Windows-only opt-in: build the sandbox without the allow rules that
+   * cannot be granted, and name their paths in `windowsUngranted`; `false`
+   * if omitted, which makes them an error. Ignored on other platforms.
+   */
+  windowsSkipUngranted?: boolean
   /** Working directory for the child. Defaults to the parent's cwd. */
   cwd?: string
   /**
@@ -386,11 +418,10 @@ export type UserNamespacePolicy =  'deny'|
 'allow';
 
 /**
- * Windows only: whether every `guardrail-host-setup` grant is present — the
- * null-device write grant, the mount-point-manager access grant (both reset
- * on reboot), and the system ancestor traverse grants (persistent). When
- * `false`, sandboxes still spawn but `> nul` redirection, path
- * canonicalization (git/jj cwd resolution), or ancestor stats degrade; run
- * `guardrail-host-setup` elevated to apply. Throws on non-Windows platforms.
+ * Windows only: whether the machine is set up for sandboxes, which takes
+ * `guardrail-host-setup --install`, elevated. When `false`, sandboxes still
+ * spawn, but their programs cannot open `NUL`, find the real path of a file
+ * (as git and jj do), or look at the directories above the ones they are
+ * allowed. Throws on non-Windows platforms.
  */
 export declare function windowsHostSetupConfigured(): boolean

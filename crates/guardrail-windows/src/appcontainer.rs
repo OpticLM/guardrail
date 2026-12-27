@@ -18,6 +18,8 @@ use windows_sys::Win32::Security::{
     WinCapabilityInternetClientSid,
 };
 
+use crate::host;
+use crate::record::Record;
 use crate::sid::Sid;
 
 const SE_GROUP_ENABLED: u32 = 4;
@@ -30,13 +32,13 @@ pub(crate) struct AppContainer {
 }
 
 impl AppContainer {
-    /// Create, or attach to, the profile of the configuration's namespace, for
-    /// children that have the capabilities `granted` too.
-    pub(crate) fn create(config: &SandboxConfig, granted: Vec<Sid>) -> io::Result<Self> {
-        let name = wide_null(&profile_name(config.windows_cache_namespace.as_deref()));
+    /// Create, or attach to, the profile of the configuration's namespace.
+    pub(crate) fn create(config: &SandboxConfig) -> io::Result<Self> {
+        let profile = profile_name(config.windows_cache_namespace.as_deref());
+        let name = wide_null(&profile);
         let display = wide_null("guardrail sandbox");
-        let registered = capabilities(NetworkPolicy::Full, false)?;
-        let registered = Attributes::of(&registered);
+        let capabilities = capabilities(config)?;
+        let registered = Attributes::of(&capabilities);
         let mut created = ptr::null_mut();
         // SAFETY: nul-terminated strings, SIDs that `registered` points to, and
         // an out-pointer to a SID that is freed here.
@@ -56,15 +58,28 @@ impl AppContainer {
         };
         match hresult(result) {
             Err(err) if err.raw_os_error() == Some(ERROR_ALREADY_EXISTS) => {}
-            created => created?,
+            created => {
+                created?;
+                Record::Profiles.add(profile.as_ref())?;
+            }
         }
-
-        let mut capabilities = capabilities(config.network, config.windows_com)?;
-        capabilities.extend(granted);
         Ok(Self {
             package: package_sid(&name)?,
             capabilities,
         })
+    }
+
+    /// Every SID of a child's token that an ACE for an AppContainer may name.
+    pub(crate) fn sids(&self) -> io::Result<Vec<Sid>> {
+        let mut sids = self.capabilities.clone();
+        sids.push(self.package.clone());
+        sids.push(Sid::parse(host::ALL_RESTRICTED_APPLICATION_PACKAGES)?);
+        Ok(sids)
+    }
+
+    /// Give children the capabilities `granted` too.
+    pub(crate) fn extend(&mut self, granted: Vec<Sid>) {
+        self.capabilities.extend(granted);
     }
 
     pub(crate) fn security_capabilities(&self) -> SecurityCapabilities<'_> {
@@ -103,40 +118,42 @@ impl SecurityCapabilities<'_> {
 ///
 /// The ACEs of a policy belong to its paths, not to a namespace, and stay.
 pub fn cleanup_namespace(namespace: Option<&str>) -> io::Result<()> {
-    let name = wide_null(&profile_name(namespace));
-    // SAFETY: `name` is nul-terminated.
-    hresult(unsafe { DeleteAppContainerProfile(name.as_ptr()) })
+    delete_profile(&profile_name(namespace))
 }
 
-/// Capabilities open what Windows keeps closed to an LPAC. These are for what
-/// ordinary programs take for granted.
-fn capabilities(network: NetworkPolicy, com: bool) -> io::Result<Vec<Sid>> {
-    let mut names = vec![
-        // Without it Winsock cannot load its protocol catalog (WSAStartup
-        // fails), which breaks Go binaries and libcurl users at startup even
-        // for pure file work.
-        "registryRead",
-        // Without it registering an ETW provider is access-denied, which
-        // PowerShell 7 does as it starts, and does not survive.
-        "lpacInstrumentation",
-    ];
-    if com {
+pub(crate) fn delete_profile(profile: &str) -> io::Result<()> {
+    // SAFETY: the name is nul-terminated.
+    hresult(unsafe { DeleteAppContainerProfile(wide_null(profile).as_ptr()) })?;
+    Record::Profiles.remove(profile.as_ref())
+}
+
+/// Capabilities open what Windows keeps closed to an LPAC.
+fn capabilities(config: &SandboxConfig) -> io::Result<Vec<Sid>> {
+    // Without it Winsock cannot load its protocol catalog (WSAStartup fails),
+    // which breaks Go binaries and libcurl users at startup even for pure file
+    // work.
+    let mut names = vec!["registryRead"];
+    if config.windows_instrumentation {
+        names.push("lpacInstrumentation");
+    }
+    if config.windows_com {
         names.push("lpacCom");
     }
     let mut well_known = Vec::new();
-    if network != NetworkPolicy::Deny {
+    if config.network != NetworkPolicy::Deny {
         // schannel TLS enumerates security packages (Chromium's network
         // sandbox grants the same pair).
         names.extend(["lpacCryptoServices", "lpacIdentityServices"]);
         well_known.push(WinCapabilityInternetClientSid);
     }
-    if network == NetworkPolicy::Full {
+    if config.network == NetworkPolicy::Full {
         well_known.push(WinCapabilityInternetClientServerSid);
     }
 
     let names = names.iter().map(|name| Sid::capability(name.as_ref()));
     names
         .chain(well_known.into_iter().map(Sid::well_known))
+        .chain([host::every_sandbox()])
         .collect()
 }
 
@@ -219,14 +236,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn capabilities_follow_the_policy() {
-        let count = |network, com| capabilities(network, com).unwrap().len();
+    fn capabilities_are_those_the_configuration_asks_for() {
+        let of = |config: SandboxConfig| capabilities(&config).unwrap();
+        let none = of(SandboxConfig::default());
+        let added = |config: SandboxConfig| {
+            let mut capabilities = of(config);
+            capabilities.retain(|capability| !none.contains(capability));
+            capabilities
+        };
+        let named = |name: &str| vec![Sid::capability(name.as_ref()).unwrap()];
 
-        let denied = count(NetworkPolicy::Deny, false);
-        let outbound = count(NetworkPolicy::OutboundOnly, false);
-        assert!(denied < outbound);
-        assert!(outbound < count(NetworkPolicy::Full, false));
-        assert_eq!(count(NetworkPolicy::Deny, true), denied + 1);
+        assert_eq!(
+            added(SandboxConfig {
+                windows_com: true,
+                ..SandboxConfig::default()
+            }),
+            named("lpacCom")
+        );
+        assert_eq!(
+            added(SandboxConfig {
+                windows_instrumentation: true,
+                ..SandboxConfig::default()
+            }),
+            named("lpacInstrumentation")
+        );
+        let network = |network| {
+            added(SandboxConfig {
+                network,
+                ..SandboxConfig::default()
+            })
+            .len()
+        };
+        assert!(network(NetworkPolicy::OutboundOnly) < network(NetworkPolicy::Full));
     }
 
     #[test]

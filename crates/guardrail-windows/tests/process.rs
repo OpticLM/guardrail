@@ -119,6 +119,8 @@ fn config_with_probe_grant() -> SandboxConfig {
         linux_audit_denials: false,
         windows_cache_namespace: Some(unique_namespace("process")),
         windows_com: false,
+        windows_instrumentation: false,
+        windows_skip_ungranted: false,
     }
 }
 

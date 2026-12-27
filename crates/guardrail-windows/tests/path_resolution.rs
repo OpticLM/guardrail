@@ -169,6 +169,8 @@ fn config_with_runtime_env(label: &str) -> SandboxConfig {
         linux_audit_denials: false,
         windows_cache_namespace: Some(unique_namespace(label)),
         windows_com: false,
+        windows_instrumentation: false,
+        windows_skip_ungranted: false,
     }
 }
 

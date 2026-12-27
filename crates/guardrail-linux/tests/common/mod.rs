@@ -50,6 +50,8 @@ pub fn base() -> SandboxConfig {
         linux_audit_denials: false,
         windows_cache_namespace: None,
         windows_com: false,
+        windows_instrumentation: false,
+        windows_skip_ungranted: false,
     }
 }
 
@@ -69,6 +71,8 @@ pub fn read_only_base() -> SandboxConfig {
         linux_audit_denials: false,
         windows_cache_namespace: None,
         windows_com: false,
+        windows_instrumentation: false,
+        windows_skip_ungranted: false,
     }
 }
 

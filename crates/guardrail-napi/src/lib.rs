@@ -210,6 +210,14 @@ pub struct SandboxOptions {
     /// the sandbox, each of which decides for itself whether it accepts a
     /// caller from an AppContainer. `dotnet` does not start without it.
     pub windows_com: Option<bool>,
+    /// Windows-only opt-in: let the children register as sources of event
+    /// tracing (ETW); `false` if omitted, ignored on other platforms.
+    /// PowerShell 7 does so as it starts, and crashes when it cannot.
+    pub windows_instrumentation: Option<bool>,
+    /// Windows-only opt-in: build the sandbox without the allow rules that
+    /// cannot be granted, and name their paths in `windowsUngranted`; `false`
+    /// if omitted, which makes them an error. Ignored on other platforms.
+    pub windows_skip_ungranted: Option<bool>,
 }
 
 /// One-shot sandbox policy + launch options. All fields optional; omitting
@@ -273,6 +281,14 @@ pub struct SpawnOptions {
     /// the sandbox, each of which decides for itself whether it accepts a
     /// caller from an AppContainer. `dotnet` does not start without it.
     pub windows_com: Option<bool>,
+    /// Windows-only opt-in: let the children register as sources of event
+    /// tracing (ETW); `false` if omitted, ignored on other platforms.
+    /// PowerShell 7 does so as it starts, and crashes when it cannot.
+    pub windows_instrumentation: Option<bool>,
+    /// Windows-only opt-in: build the sandbox without the allow rules that
+    /// cannot be granted, and name their paths in `windowsUngranted`; `false`
+    /// if omitted, which makes them an error. Ignored on other platforms.
+    pub windows_skip_ungranted: Option<bool>,
     /// Working directory for the child. Defaults to the parent's cwd.
     pub cwd: Option<String>,
     /// stdin disposition; `"inherit"` (default) shares the parent's stream,
@@ -392,6 +408,8 @@ fn build_config(opts: SandboxOptions) -> Result<SandboxConfig> {
         darwin_sandbox_profiles,
         windows_cache_namespace: opts.windows_cache_namespace,
         windows_com: opts.windows_com.unwrap_or(false),
+        windows_instrumentation: opts.windows_instrumentation.unwrap_or(false),
+        windows_skip_ungranted: opts.windows_skip_ungranted.unwrap_or(false),
     })
 }
 
@@ -411,6 +429,8 @@ impl From<SpawnOptions> for (SandboxOptions, SandboxSpawnOptions) {
                 darwin_sandbox_profiles: options.darwin_sandbox_profiles,
                 windows_cache_namespace: options.windows_cache_namespace,
                 windows_com: options.windows_com,
+                windows_instrumentation: options.windows_instrumentation,
+                windows_skip_ungranted: options.windows_skip_ungranted,
             },
             SandboxSpawnOptions {
                 cwd: options.cwd,
@@ -471,8 +491,8 @@ impl Sandbox {
             .map_err(to_napi_err)
     }
 
-    /// Windows only: the allowed paths that the child cannot reach all the
-    /// same, because this user may not change their permissions. Empty on other
+    /// Windows only: the allowed paths that `windowsSkipUngranted` passed by,
+    /// because this user may not change their permissions. Empty on other
     /// platforms.
     #[napi(getter)]
     pub fn windows_ungranted(&self) -> Vec<UngrantedPath> {
@@ -539,29 +559,20 @@ pub fn probe_support() -> Result<()> {
     PlatformBackend::probe_support().map_err(to_napi_err)
 }
 
-/// Windows only: whether every `guardrail-host-setup` grant is present — the
-/// null-device write grant, the mount-point-manager access grant (both reset
-/// on reboot), and the system ancestor traverse grants (persistent). When
-/// `false`, sandboxes still spawn but `> nul` redirection, path
-/// canonicalization (git/jj cwd resolution), or ancestor stats degrade; run
-/// `guardrail-host-setup` elevated to apply. Throws on non-Windows platforms.
+/// Windows only: whether the machine is set up for sandboxes, which takes
+/// `guardrail-host-setup --install`, elevated. When `false`, sandboxes still
+/// spawn, but their programs cannot open `NUL`, find the real path of a file
+/// (as git and jj do), or look at the directories above the ones they are
+/// allowed. Throws on non-Windows platforms.
 #[napi]
 pub fn windows_host_setup_configured() -> Result<bool> {
     #[cfg(windows)]
-    {
-        let nul = guardrail::null_device_write_configured()
-            .map_err(|err| Error::new(Status::GenericFailure, err.to_string()))?;
-        let mountmgr = guardrail::mount_point_manager_access_configured()
-            .map_err(|err| Error::new(Status::GenericFailure, err.to_string()))?;
-        let traverse = guardrail::system_traverse_grants_configured()
-            .map_err(|err| Error::new(Status::GenericFailure, err.to_string()))?;
-        Ok(nul && mountmgr && traverse)
-    }
+    return match guardrail::missing_windows_host_setup() {
+        Ok(missing) => Ok(missing.is_empty()),
+        Err(err) => Err(Error::new(Status::GenericFailure, err.to_string())),
+    };
     #[cfg(not(windows))]
-    Err(Error::new(
-        Status::GenericFailure,
-        "windowsHostSetupConfigured is Windows-only",
-    ))
+    Err(windows_only("windowsHostSetupConfigured"))
 }
 
 /// Windows only: delete the AppContainer profile of a namespace, and the
@@ -571,18 +582,34 @@ pub fn windows_host_setup_configured() -> Result<bool> {
 #[napi]
 pub fn cleanup_windows_namespace(namespace: Option<String>) -> Result<()> {
     #[cfg(windows)]
-    {
-        guardrail::cleanup_windows_namespace(namespace.as_deref())
-            .map_err(|err| Error::new(Status::GenericFailure, err.to_string()))
-    }
+    return guardrail::cleanup_windows_namespace(namespace.as_deref())
+        .map_err(|err| Error::new(Status::GenericFailure, err.to_string()));
     #[cfg(not(windows))]
     {
-        let _ = namespace;
-        Err(Error::new(
-            Status::GenericFailure,
-            "cleanupWindowsNamespace is Windows-only",
-        ))
+        drop(namespace);
+        Err(windows_only("cleanupWindowsNamespace"))
     }
+}
+
+/// Windows only: remove everything guardrail has left on the host for this
+/// user: what policies put on their paths, and the AppContainer profile of every
+/// namespace. Let every sandbox end first. Takes about as long as it took to
+/// grant the paths. Throws on non-Windows platforms.
+#[napi]
+pub fn cleanup_windows_user() -> Result<()> {
+    #[cfg(windows)]
+    return guardrail::cleanup_windows_user()
+        .map_err(|err| Error::new(Status::GenericFailure, err.to_string()));
+    #[cfg(not(windows))]
+    Err(windows_only("cleanupWindowsUser"))
+}
+
+#[cfg(not(windows))]
+fn windows_only(function: &str) -> Error {
+    Error::new(
+        Status::GenericFailure,
+        format!("{function} is Windows-only"),
+    )
 }
 
 /// Spawn `command` (with `args`) confined by `options`. Each standard stream

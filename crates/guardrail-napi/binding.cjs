@@ -590,6 +590,7 @@ module.exports = nativeBinding
 module.exports.Sandbox = nativeBinding.Sandbox
 module.exports.SandboxChild = nativeBinding.SandboxChild
 module.exports.cleanupWindowsNamespace = nativeBinding.cleanupWindowsNamespace
+module.exports.cleanupWindowsUser = nativeBinding.cleanupWindowsUser
 module.exports.FsAccessKind = nativeBinding.FsAccessKind
 module.exports.JsFsAccessKind = nativeBinding.JsFsAccessKind
 module.exports.FsRight = nativeBinding.FsRight

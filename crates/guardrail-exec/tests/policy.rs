@@ -16,6 +16,8 @@ linux-audit-denials = true
 darwin-sandbox-profiles = ["/etc/guardrail/dev.sb"]
 windows-cache-namespace = "build"
 windows-com = true
+windows-instrumentation = true
+windows-skip-ungranted = true
 
 [[fs]]
 read-allow = "/usr"
@@ -66,6 +68,8 @@ PATH = "/usr/bin"
         darwin_sandbox_profiles: vec![PathBuf::from("/etc/guardrail/dev.sb")],
         windows_cache_namespace: Some("build".to_owned()),
         windows_com: true,
+        windows_instrumentation: true,
+        windows_skip_ungranted: true,
     };
 
     assert_eq!(toml::from_str::<SandboxConfig>(policy).unwrap(), expected);

@@ -3,19 +3,27 @@
 #![cfg(windows)]
 
 use std::ffi::OsStr;
+use std::fmt::{self, Display, Formatter};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr;
 use std::slice;
 
 use windows_sys::Win32::Foundation::LocalFree;
-use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
+use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSidToSidW};
 use windows_sys::Win32::Security::{
     CopySid, CreateWellKnownSid, DeriveCapabilitySidsFromName, GetLengthSid, PSID,
     WELL_KNOWN_SID_TYPE,
 };
 
 use crate::handle::bool_result;
+
+/// How a capability SID starts: revision 1, ten sub-authorities, authority 15,
+/// and the first sub-authority.
+const CAPABILITY: [u8; 12] = [1, 10, 0, 0, 0, 0, 0, 15, 3, 0, 0, 0];
+/// Where the hash of its name is: past the second sub-authority, 1024.
+const HASH_AT: usize = CAPABILITY.len() + 4;
+const OWN: &[u8; 16] = b"guardrail-policy";
 
 /// The bytes of a SID, which hold no pointers and are equal when it is.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -89,17 +97,25 @@ impl Sid {
         }
     }
 
-    /// A SID that nobody has but the tokens guardrail gives it to: `S-1-0-…`,
-    /// ending in the SHA-256 of `name`.
-    pub(crate) fn private(name: &OsStr) -> io::Result<Self> {
-        const REVISION: u8 = 1;
-        const NULL_AUTHORITY: [u8; 6] = [0; 6];
-        let Self(capability) = Self::capability(name)?;
-        let hash = &capability[capability.len() - 32..];
-        let mut sid = vec![REVISION, (hash.len() / 4) as u8];
-        sid.extend(NULL_AUTHORITY);
-        sid.extend(hash);
+    /// The SID of a capability that no token has but those guardrail makes. It
+    /// is built like the ones of Windows, but the first half of the hash is the
+    /// same in all, so that whoever finds an ACE can tell that it is guardrail's.
+    pub(crate) fn own(name: &OsStr) -> io::Result<Self> {
+        let Self(mut sid) = Self::capability(name)?;
+        for (byte, own) in sid.iter_mut().skip(HASH_AT).zip(OWN) {
+            *byte = *own;
+        }
         Ok(Self(sid))
+    }
+
+    /// Whether [`Sid::own`] made this SID.
+    pub(crate) fn is_own(&self) -> bool {
+        self.0.starts_with(&CAPABILITY) && self.0.iter().skip(HASH_AT).take(OWN.len()).eq(OWN)
+    }
+
+    /// The half of the hash that tells one of [`Sid::own`]'s from another.
+    pub(crate) fn distinction(&self) -> &[u8] {
+        self.0.get(HASH_AT + OWN.len()..).unwrap_or_default()
     }
 
     /// Whether `bytes` start with this SID. A SID states its own length, so
@@ -113,6 +129,23 @@ impl Sid {
     }
 }
 
+/// The `S-1-…` form.
+impl Display for Sid {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let mut text = ptr::null_mut();
+        // SAFETY: the bytes are a valid SID. On success the call allocates
+        // `text`, nul-terminated, which is read before it is freed.
+        unsafe {
+            bool_result(ConvertSidToStringSidW(self.as_psid(), &mut text))
+                .map_err(|_| fmt::Error)?;
+            let len = (0..).take_while(|&at| *text.add(at) != 0).count();
+            let written = f.write_str(&String::from_utf16_lossy(slice::from_raw_parts(text, len)));
+            LocalFree(text.cast());
+            written
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -120,7 +153,7 @@ mod tests {
     #[test]
     fn a_name_gives_the_same_sids_every_time_and_another_name_others() {
         let [name, other] = [r"allow C:\a", r"allow C:\b"].map(OsStr::new);
-        for sid in [Sid::capability, Sid::private] {
+        for sid in [Sid::capability, Sid::own] {
             assert_eq!(sid(name).unwrap(), sid(name).unwrap());
             assert_ne!(sid(name).unwrap(), sid(other).unwrap());
         }
@@ -135,12 +168,12 @@ mod tests {
     }
 
     #[test]
-    fn a_private_sid_is_one_that_windows_takes() {
-        use windows_sys::Win32::Security::IsValidSid;
-
-        let sid = Sid::private(OsStr::new("deny")).unwrap();
-        // SAFETY: `sid` is as long as its count of sub-authorities says.
-        assert_ne!(unsafe { IsValidSid(sid.as_psid()) }, 0);
-        assert_eq!(unsafe { GetLengthSid(sid.as_psid()) } as usize, sid.0.len());
+    fn what_guardrail_made_can_be_told_from_what_it_did_not() {
+        let own = Sid::own(OsStr::new("lpacCom")).unwrap();
+        let of_windows = Sid::capability(OsStr::new("lpacCom")).unwrap();
+        assert!(own.is_own());
+        assert!(!of_windows.is_own());
+        assert!(!Sid::parse("S-1-15-2-2").unwrap().is_own());
+        assert_eq!(Sid::parse(&own.to_string()).unwrap(), own);
     }
 }
