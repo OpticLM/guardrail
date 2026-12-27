@@ -65,6 +65,10 @@ jobs:
         run: cargo test --doc
       - name: Test native platform backend
         run: cargo test -p ${{ matrix.native_package }} --all-targets
+      - name: Test Windows host setup
+        # Needs an administrator, which only a runner is without asking.
+        if: runner.os == 'Windows'
+        run: cargo test -p guardrail-windows --test host_setup -- --ignored
       - name: Install Node binding dependencies
         run: pnpm install --frozen-lockfile
         working-directory: crates/guardrail-napi
