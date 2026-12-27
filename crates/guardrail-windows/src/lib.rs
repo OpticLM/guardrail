@@ -4,6 +4,11 @@
 //! Object, places them in an AppContainer for filesystem/network confinement,
 //! and resumes them only after all policy is installed.
 //!
+//! [`WindowsBackend`] makes the AppContainer itself, on every Windows.
+//! [`ProcessContainerBackend`] has a recent Windows 11 make the sandbox; see
+//! [Process container](#process-container). What the other sections say about
+//! AppContainers, ACLs, and the host setup is about the former.
+//!
 //! Standard handles cross the process boundary through an inert, permanently
 //! suspended helper process. Guardrail duplicates file, pipe, and device
 //! handles into that isolated handle table and declares the helper as the
@@ -159,7 +164,50 @@
 //!   `tempfile.mkdtemp` does, a DACL of its own that names the user, but not the
 //!   AppContainer. The child cannot enter what it made, so `pip install` and
 //!   `python -m venv` fail. No capability passes that DACL. `uv venv`, and
-//!   `uv pip install` of wheels, work.
+//!   `uv pip install` of wheels, work. In a [process container](#process-container)
+//!   all of it does.
+//!
+//! # Process container
+//!
+//! Windows 11 has a sandbox of its own since updates of August 2026 (24H2 from
+//! build 26100.9278, 25H2 from 26200.9278, 26H1 from 28000.2804, and 26H2).
+//! [`ProcessContainerBackend`] uses it. An application chooses it explicitly, and
+//! can ask [`probe_support`](guardrail_core::Backend::probe_support) first: where
+//! it is missing, building the backend is an error.
+//!
+//! Windows checks each access by path there, so permissions stay as they are.
+//! Building one takes as long for a large tree as for an empty one, needs no host
+//! setup, and leaves nothing: Windows removes the container's directory
+//! (`LOCALAPPDATA`, `TEMP`) when the backend and its children are gone, or the
+//! host is. Rules hold at once for files that are created or moved in later, and
+//! programs can use files with permissions of their own, as Python makes them.
+//!
+//! * A path can be readable and executable, have all three rights, or have none.
+//!   A policy that comes to anything else for the path of one of its rules is
+//!   [`Error::Unsupported`](guardrail_core::Error::Unsupported): so
+//!   `ReadAllow` takes an `ExecuteAllow`, and a `ReadDeny` beneath an allowed
+//!   path takes an `ExecuteDeny` and a `WriteDeny`. So is making the root of a
+//!   drive writable, which Windows does not apply to what is beneath it.
+//! * The `windows_*` options are refused, since there is no choice about what they
+//!   are for. Children can always use COM and event tracing, and each backend has
+//!   a container of its own.
+//! * The container is an AppContainer, but not an LPAC. So what Windows opens to
+//!   `ALL APPLICATION PACKAGES` needs no rule, which is somewhat more than an LPAC
+//!   can reach. Most is in `C:\Windows` and `C:\Program Files`, and to be read, but
+//!   `C:\ProgramData\Microsoft\MapData` can be written too. A deny rule closes
+//!   any of it.
+//! * A rule is about a path, not about the file there. A denied file that also has
+//!   a hard link in an allowed directory can be read by that name. The child cannot
+//!   make such a link.
+//! * With `NetworkPolicy::Deny`, children can still open sockets and reach each
+//!   other by loopback, but nothing else. `NetworkPolicy::Full` includes the
+//!   host's `127.0.0.1`, which the AppContainer of the other backend cannot reach.
+//! * `SystemRoot` and `LOCALAPPDATA` must be in `env`, but not `USERPROFILE`.
+//! * The host is the child's parent, since Windows passes no handles of a helper to
+//!   such a child. While it is created, copies of its standard handles can be
+//!   inherited from the host: another thread that starts a program at that moment,
+//!   without a list of handles, passes them on to it.
+//! * msys2-runtime binaries do not start here either.
 //!
 //! # Program resolution
 //!
@@ -189,6 +237,7 @@ mod host;
 mod job;
 mod mark;
 mod process;
+mod process_container;
 mod record;
 mod sid;
 mod tree;
@@ -202,6 +251,7 @@ pub use backend::WindowsBackend;
 #[doc(hidden)]
 pub use host::known_folder;
 pub use host::{apply_host_setup, missing_host_setup, revert_host_setup};
+pub use process_container::ProcessContainerBackend;
 
 use record::Record;
 

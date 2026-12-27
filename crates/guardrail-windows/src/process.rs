@@ -10,8 +10,8 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, OwnedHandle, RawHandle};
 use std::path::Path;
 use std::process::{ChildStderr, ChildStdin, ChildStdout};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::{io, mem, ptr};
 
 use guardrail_core::{Error, Result, SandboxChild, SandboxCommand, StdioMode, WindowsChildStdio};
@@ -45,12 +45,20 @@ use windows_sys::Win32::System::WindowsProgramming::PROCESS_CREATION_ALL_APPLICA
 use crate::appcontainer::AppContainer;
 use crate::handle::{bool_result, owned_handle_from_raw, resume_then_close_thread};
 use crate::job;
+use crate::process_container::Environment;
+
+/// What confines a child.
+#[derive(Clone, Copy)]
+pub(crate) enum Container<'a> {
+    App(&'a AppContainer),
+    Process(&'a Arc<Environment>),
+}
 
 pub(crate) fn launch(
     command: SandboxCommand,
     env: &BTreeMap<String, String>,
     job: OwnedHandle,
-    appcontainer: &AppContainer,
+    container: Container,
 ) -> Result<SandboxChild> {
     let mut command_line = command_line_block(&command.program, &command.args);
     let environment = environment_block(env);
@@ -70,56 +78,80 @@ pub(crate) fn launch(
     // receive file, pipe, or device handles. Real consoles take the
     // creation-time inheritance path described by HandleBroker::new.
     let mut owned_broker = None;
-    let broker: &HandleBroker = if stdio.has_console_handle() {
-        owned_broker.insert(
-            HandleBroker::new(Some(&stdio))
-                .map_err(|err| Error::confinement("handle broker", err))?,
-        )
-    } else {
-        handle_broker().map_err(|err| Error::confinement("handle broker", err))?
+    let broker: Option<&HandleBroker> = match container {
+        Container::App(_) if stdio.has_console_handle() => Some(
+            owned_broker.insert(
+                HandleBroker::new(Some(&stdio))
+                    .map_err(|err| Error::confinement("handle broker", err))?,
+            ),
+        ),
+        Container::App(_) => {
+            Some(handle_broker().map_err(|err| Error::confinement("handle broker", err))?)
+        }
+        // Windows passes such a child no handles of a declared parent process.
+        Container::Process(_) => None,
     };
-    let brokered_stdio =
-        BrokeredStdio::new(broker, &stdio).map_err(|err| Error::confinement("stdio", err))?;
+    let inherited_stdio =
+        InheritedStdio::new(broker, &stdio).map_err(|err| Error::confinement("stdio", err))?;
 
     let mut startup = STARTUPINFOEXW {
         StartupInfo: windows_sys::Win32::System::Threading::STARTUPINFOW {
             cb: mem::size_of::<STARTUPINFOEXW>() as u32,
             dwFlags: STARTF_USESTDHANDLES,
-            hStdInput: brokered_stdio.stdin.raw,
-            hStdOutput: brokered_stdio.stdout.raw,
-            hStdError: brokered_stdio.stderr.raw,
+            hStdInput: inherited_stdio.stdin.raw(),
+            hStdOutput: inherited_stdio.stdout.raw(),
+            hStdError: inherited_stdio.stderr.raw(),
             ..windows_sys::Win32::System::Threading::STARTUPINFOW::default()
         },
         ..STARTUPINFOEXW::default()
     };
     // UpdateProcThreadAttribute retains these pointers until the attribute list
     // is destroyed, so every pointee must be declared before the list.
-    let mut security_capabilities = appcontainer.security_capabilities();
+    let mut security_capabilities = None;
+    let mut security_environment;
     let mut all_application_packages_policy =
         Box::new(PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT);
     let mut inheritable_handles: [HANDLE; 3] = [
-        brokered_stdio.stdin.raw,
-        brokered_stdio.stdout.raw,
-        brokered_stdio.stderr.raw,
+        inherited_stdio.stdin.raw(),
+        inherited_stdio.stdout.raw(),
+        inherited_stdio.stderr.raw(),
     ];
-    let mut parent_process = broker.process.as_raw_handle();
+    let mut parent_process;
+    let mut guards: Vec<Box<dyn Any + Send>> = Vec::new();
     let mut attributes =
-        AttributeList::new(4).map_err(|err| Error::confinement("appcontainer", err))?;
-    attributes
-        .update_security_capabilities(security_capabilities.as_mut_ptr())
-        .map_err(|err| Error::confinement("appcontainer", err))?;
-    attributes
-        .opt_out_all_application_packages(all_application_packages_policy.as_mut())
-        .map_err(|err| Error::confinement("appcontainer", err))?;
+        AttributeList::new(4).map_err(|err| Error::confinement("process attributes", err))?;
+    match container {
+        Container::App(appcontainer) => {
+            let capabilities = security_capabilities.insert(appcontainer.security_capabilities());
+            attributes
+                .update_security_capabilities(capabilities.as_mut_ptr())
+                .map_err(|err| Error::confinement("appcontainer", err))?;
+            attributes
+                .opt_out_all_application_packages(all_application_packages_policy.as_mut())
+                .map_err(|err| Error::confinement("appcontainer", err))?;
+        }
+        Container::Process(environment) => {
+            security_environment = environment.handle();
+            attributes
+                .update_security_environment(&mut security_environment)
+                .map_err(|err| Error::confinement("process container", err))?;
+            // Closing it takes away the directories that the child keeps its
+            // state in.
+            guards.push(Box::new(Arc::clone(environment)));
+        }
+    }
     // Restrict inheritance to exactly the three standard handles so no other
     // transiently-inheritable parent handle can leak into the sandbox even
     // though bInheritHandles must be TRUE for stdio to cross.
     attributes
         .update_handle_list(&mut inheritable_handles)
         .map_err(|err| Error::confinement("handle hygiene", err))?;
-    attributes
-        .update_parent_process(&mut parent_process)
-        .map_err(|err| Error::confinement("handle broker", err))?;
+    if let Some(broker) = broker {
+        parent_process = broker.process.as_raw_handle();
+        attributes
+            .update_parent_process(&mut parent_process)
+            .map_err(|err| Error::confinement("handle broker", err))?;
+    }
     startup.lpAttributeList = attributes.as_mut_ptr();
 
     let mut process_info = PROCESS_INFORMATION::default();
@@ -127,8 +159,9 @@ pub(crate) fn launch(
     // SAFETY: all pointers either are null or point to nul-terminated UTF-16
     // buffers that outlive the call. `command_line` is mutable because
     // CreateProcessW may rewrite its command-line buffer. The extended startup
-    // attribute list, SECURITY_CAPABILITIES, helper process, and three
-    // helper-owned standard handles outlive the call.
+    // attribute list, SECURITY_CAPABILITIES or security environment, helper
+    // process if there is one, and three inherited standard handles outlive the
+    // call.
     let created = unsafe {
         CreateProcessW(
             application_name_ptr,
@@ -145,8 +178,8 @@ pub(crate) fn launch(
     };
     let create_result = bool_result(created).map_err(Error::Spawn);
     // The target has inherited its own copies on success. On failure these
-    // were never consumed. Either way, remove the transient broker copies now.
-    drop(brokered_stdio);
+    // were never consumed. Either way, remove the transient copies now.
+    drop(inherited_stdio);
     create_result?;
 
     // The child holds its own inherited copies now, so close our local source
@@ -186,7 +219,6 @@ pub(crate) fn launch(
     }
 
     let pid = process_info.dwProcessId;
-    let mut guards: Vec<Box<dyn Any + Send>> = Vec::new();
     if let Some(broker) = owned_broker {
         // A target inheriting a real console handle must keep its
         // launch-specific broker (and the broker's outer Job Object) alive.
@@ -195,9 +227,9 @@ pub(crate) fn launch(
     // SAFETY: the owned process handle, owned job handle, and pid all come
     // from the successful CreateProcessW + AssignProcessToJobObject sequence
     // above and are transferred into SandboxChild together with the parent
-    // pipe ends. The cleanup guard owns the launch-specific handle broker when
-    // one is required, and is dropped after the raw child and Job Object
-    // handles.
+    // pipe ends. The cleanup guards own the security environment of a process
+    // container and the launch-specific handle broker when one is required, and
+    // are dropped after the raw child and Job Object handles.
     Ok(unsafe {
         SandboxChild::from_windows_handles_with_guards(process, job, pid, parent_stdio, guards)
     })
@@ -403,22 +435,46 @@ impl Drop for RemoteHandle<'_> {
     }
 }
 
-/// The broker-owned copies passed through the explicit inheritance list.
-struct BrokeredStdio<'a> {
-    stdin: RemoteHandle<'a>,
-    stdout: RemoteHandle<'a>,
-    stderr: RemoteHandle<'a>,
+/// An inheritable handle, in the broker process or in this one.
+enum InheritableHandle<'a> {
+    Remote(RemoteHandle<'a>),
+    Local(OwnedHandle),
 }
 
-impl<'a> BrokeredStdio<'a> {
-    fn new(broker: &'a HandleBroker, stdio: &PreparedStdio) -> io::Result<Self> {
-        let stdin = broker.inherit_stream(stdio.child_stdin.as_raw_handle(), 0)?;
-        let stdout = broker.inherit_stream(stdio.child_stdout.as_raw_handle(), 1)?;
-        let stderr = broker.inherit_stream(stdio.child_stderr.as_raw_handle(), 2)?;
+impl InheritableHandle<'_> {
+    fn raw(&self) -> HANDLE {
+        match self {
+            Self::Remote(handle) => handle.raw,
+            Self::Local(handle) => handle.as_raw_handle(),
+        }
+    }
+}
+
+/// The copies passed through the explicit inheritance list, which are in this
+/// process if there is no broker.
+struct InheritedStdio<'a> {
+    stdin: InheritableHandle<'a>,
+    stdout: InheritableHandle<'a>,
+    stderr: InheritableHandle<'a>,
+}
+
+impl<'a> InheritedStdio<'a> {
+    fn new(broker: Option<&'a HandleBroker>, stdio: &PreparedStdio) -> io::Result<Self> {
+        let inherit = |source: &OwnedHandle, stream_index| {
+            let source = source.as_raw_handle();
+            io::Result::Ok(match broker {
+                Some(broker) => {
+                    InheritableHandle::Remote(broker.inherit_stream(source, stream_index)?)
+                }
+                None => {
+                    InheritableHandle::Local(duplicate_local_with_inheritability(source, true)?)
+                }
+            })
+        };
         Ok(Self {
-            stdin,
-            stdout,
-            stderr,
+            stdin: inherit(&stdio.child_stdin, 0)?,
+            stdout: inherit(&stdio.child_stdout, 1)?,
+            stderr: inherit(&stdio.child_stderr, 2)?,
         })
     }
 }
@@ -771,6 +827,26 @@ impl AttributeList {
                 PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY as usize,
                 ptr::from_mut(policy).cast(),
                 mem::size_of::<u32>(),
+                ptr::null_mut(),
+                ptr::null(),
+            )
+        };
+        bool_result(ok)
+    }
+
+    /// Put the child in a process container.
+    fn update_security_environment(&mut self, environment: &mut HANDLE) -> io::Result<()> {
+        // ProcThreadAttributeValue(35, thread: false, input: true, additive: false)
+        const PROC_THREAD_ATTRIBUTE_SECURITY_ENVIRONMENT: usize = 0x2_0023;
+        // SAFETY: `environment` points to an open handle and outlives the
+        // attribute list; all remaining arguments are scalars or null.
+        let ok = unsafe {
+            UpdateProcThreadAttribute(
+                self.as_mut_ptr(),
+                0,
+                PROC_THREAD_ATTRIBUTE_SECURITY_ENVIRONMENT,
+                ptr::from_mut(environment).cast(),
+                mem::size_of::<HANDLE>(),
                 ptr::null_mut(),
                 ptr::null(),
             )

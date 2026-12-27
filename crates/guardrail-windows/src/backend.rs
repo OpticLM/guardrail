@@ -10,6 +10,7 @@ use guardrail_core::{
 
 use crate::acl::{self, Applied};
 use crate::appcontainer::AppContainer;
+use crate::process::Container;
 use crate::{job, process};
 
 /// The Windows sandbox backend.
@@ -58,7 +59,8 @@ impl Backend for WindowsBackend {
 
     fn spawn(&self, command: SandboxCommand) -> Result<SandboxChild> {
         let job = job::create(&self.config)?;
-        process::launch(command, &self.config.env, job, &self.appcontainer)
+        let container = Container::App(&self.appcontainer);
+        process::launch(command, &self.config.env, job, container)
     }
 
     fn explain(&self, path: &Path, right: FsRight) -> Result<FsExplanation> {
