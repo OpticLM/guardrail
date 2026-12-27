@@ -29,6 +29,8 @@ jobs:
             native_package: guardrail-macos
           - host: windows-latest
             native_package: guardrail-windows
+          - host: windows-11-arm
+            native_package: guardrail-windows
     steps:
       - uses: actions/checkout@v7
       - name: Setup pnpm
@@ -51,7 +53,7 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('Cargo.lock') }}
       - name: Enable unprivileged user namespaces
         # Ubuntu 24.04 runners restrict unprivileged user namespaces via
         # AppArmor; the Linux backend needs them for its per-spawn
@@ -69,6 +71,10 @@ jobs:
         # Needs an administrator, which only a runner is without asking.
         if: runner.os == 'Windows'
         run: cargo test -p guardrail-windows --test host_setup -- --ignored
+      - name: Test Windows process containers
+        # The only runner that has them.
+        if: matrix.host == 'windows-11-arm'
+        run: cargo test -p guardrail-windows --test process_container -- --ignored
       - name: Install Node binding dependencies
         run: pnpm install --frozen-lockfile
         working-directory: crates/guardrail-napi
