@@ -248,6 +248,14 @@ export interface SandboxOptions {
    * if omitted, which makes them an error. Ignored on other platforms.
    */
   windowsSkipUngranted?: boolean
+  /**
+   * Windows-only choice of the sandbox that is part of Windows 11, its
+   * process container, in place of an AppContainer; `false` if omitted,
+   * ignored on other platforms. An error where
+   * `windowsProcessContainerSupported()` is `false`, for `fs` rules that it
+   * cannot express, and with any other `windows*` option.
+   */
+  windowsProcessContainer?: boolean
 }
 
 /** Per-spawn launch options for a reusable [`Sandbox`]. */
@@ -373,6 +381,14 @@ export interface SpawnOptions {
    * if omitted, which makes them an error. Ignored on other platforms.
    */
   windowsSkipUngranted?: boolean
+  /**
+   * Windows-only choice of the sandbox that is part of Windows 11, its
+   * process container, in place of an AppContainer; `false` if omitted,
+   * ignored on other platforms. An error where
+   * `windowsProcessContainerSupported()` is `false`, for `fs` rules that it
+   * cannot express, and with any other `windows*` option.
+   */
+  windowsProcessContainer?: boolean
   /** Working directory for the child. Defaults to the parent's cwd. */
   cwd?: string
   /**
@@ -425,3 +441,10 @@ export type UserNamespacePolicy =  'deny'|
  * allowed. Throws on non-Windows platforms.
  */
 export declare function windowsHostSetupConfigured(): boolean
+
+/**
+ * Windows only: whether this Windows has the process containers that the option
+ * `windowsProcessContainer` chooses. Updates of Windows 11 from August 2026 on
+ * brought them. Throws on non-Windows platforms.
+ */
+export declare function windowsProcessContainerSupported(): boolean

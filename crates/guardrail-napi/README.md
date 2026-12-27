@@ -1078,6 +1078,61 @@ Guardrail sets nothing on its own that a program may need besides: the
 environment, a home directory, COM, and event tracing are all yours to give.
 Read [Required Environment](#required-environment) before the first spawn.
 
+A recent Windows 11 can make the sandbox itself, without the host setup and the
+ACLs that the sections below are about: see
+[Process Container](#process-container).
+
+### Process Container
+
+Windows 11 has a sandbox of its own since updates of August 2026: 24H2 from build
+26100.9278, 25H2 from 26200.9278, 26H1 from 28000.2804, and 26H2. An app chooses
+it with `windowsProcessContainer: true`, and can ask whether the computer has it.
+Where it is missing, `Sandbox.build` and `spawn` fail; guardrail never falls back
+to the other sandbox by itself.
+
+```js
+import { Sandbox, windowsProcessContainerSupported } from '@opticlm/guardrail'
+
+const windowsProcessContainer = windowsProcessContainerSupported()
+const sandbox = await Sandbox.build({
+  fs, // read-allow with execute-allow for each path: works in both
+  env,
+  windowsProcessContainer,
+  // PowerShell 7 needs it in the other sandbox. A process container takes
+  // none of these options.
+  windowsInstrumentation: !windowsProcessContainer,
+})
+```
+
+Windows checks each access by path there, and permissions stay as they are. So a
+large directory takes no longer than an empty one, a file that is moved in is
+covered at once, no host setup is needed, and nothing is left on the computer.
+Python works unpatched, `venv`, `pip`, and `pytest` included, which it does not in
+the other sandbox.
+
+- `fs` rules must come to one of three things for a path: read and execute, all
+  three rights, or nothing. Anything else is an error that names the path. So put
+  an `execute-allow` next to each `read-allow`, and to hide a directory beneath an
+  allowed one, deny all three rights. The root of a drive cannot be made writable.
+- Programs outside `C:\Windows` need a rule, and some in `C:\Program Files` too,
+  such as Node.js: `read-allow` and `execute-allow` for their directory.
+- The other `windows*` options are an error. COM and event tracing are always
+  open to the child, and what Windows opens to every AppContainer needs no rule,
+  such as most of `C:\Program Files`; a deny rule closes it.
+- `env` must have `SystemRoot` and `LOCALAPPDATA`. For the rest,
+  [Required Environment](#required-environment) applies: give the child a home of
+  its own.
+- With `network: 'deny'`, children can still talk to each other by loopback. With
+  `'full'`, they can reach `127.0.0.1` of the host.
+- Git Bash does not start here either.
+
+Tested result: on Windows 11 25H2 (26200.10251, arm64, with arm64 and x64 builds
+of guardrail), with and without administrator rights, `python -m venv`,
+`pip install`, `pytest`, HTTPS from Python and from PowerShell 7, `git clone` and
+`git commit`, and `npm install` completed. A denied directory and one without a
+rule stayed closed. Commands in a project of 30,000 files started in 0.1 s, the
+first one included.
+
 ### Required Environment
 
 The child's environment is exactly `env`; nothing is inherited, and guardrail
@@ -1402,7 +1457,8 @@ Tested result: `go version` and `go build` completed successfully.
   AppContainer, so the child cannot enter what it has just made. `pip install`,
   `python -m venv`, and building a package from source fail at that, and no
   policy can help: the permissions are Python's own choice. `uv venv`,
-  `uv pip install` of wheels, and `python -m venv --without-pip` work.
+  `uv pip install` of wheels, and `python -m venv --without-pip` work. In a
+  [process container](#process-container) all of it does.
 - Standard streams are inherited by default. Set per-spawn `stdin`/`stdout`/
   `stderr` to `'pipe'` to expose Node `Writable`/`Readable` streams, or to
   `'ignore'` to connect the platform null device. `wait()` reports exit status
@@ -1599,6 +1655,7 @@ marked *ignored* is an honest no-op there.
 | `windowsCom` | ignored | ignored | opt-in: children may use COM (`lpacCom` capability) |
 | `windowsInstrumentation` | ignored | ignored | opt-in: children may register for event tracing (`lpacInstrumentation` capability) |
 | `windowsSkipUngranted` | ignored | ignored | opt-in: allow rules this user cannot grant are skipped instead of failing the build |
+| `windowsProcessContainer` | ignored | ignored | opt-in: Windows 11 makes the sandbox, which enforces `fs` and `network`; an error where it cannot (see [Process Container](#process-container)) |
 
 Linux applies the following exact-runtime-ABI behavior:
 

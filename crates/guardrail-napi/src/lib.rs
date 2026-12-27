@@ -16,7 +16,6 @@ use std::io::{Read, Write};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::path::PathBuf;
 use std::process::{ChildStdin, ExitStatus};
-use std::sync::Arc;
 use std::sync::mpsc::{Sender, channel};
 
 use napi::bindgen_prelude::*;
@@ -218,6 +217,12 @@ pub struct SandboxOptions {
     /// cannot be granted, and name their paths in `windowsUngranted`; `false`
     /// if omitted, which makes them an error. Ignored on other platforms.
     pub windows_skip_ungranted: Option<bool>,
+    /// Windows-only choice of the sandbox that is part of Windows 11, its
+    /// process container, in place of an AppContainer; `false` if omitted,
+    /// ignored on other platforms. An error where
+    /// `windowsProcessContainerSupported()` is `false`, for `fs` rules that it
+    /// cannot express, and with any other `windows*` option.
+    pub windows_process_container: Option<bool>,
 }
 
 /// One-shot sandbox policy + launch options. All fields optional; omitting
@@ -289,6 +294,12 @@ pub struct SpawnOptions {
     /// cannot be granted, and name their paths in `windowsUngranted`; `false`
     /// if omitted, which makes them an error. Ignored on other platforms.
     pub windows_skip_ungranted: Option<bool>,
+    /// Windows-only choice of the sandbox that is part of Windows 11, its
+    /// process container, in place of an AppContainer; `false` if omitted,
+    /// ignored on other platforms. An error where
+    /// `windowsProcessContainerSupported()` is `false`, for `fs` rules that it
+    /// cannot express, and with any other `windows*` option.
+    pub windows_process_container: Option<bool>,
     /// Working directory for the child. Defaults to the parent's cwd.
     pub cwd: Option<String>,
     /// stdin disposition; `"inherit"` (default) shares the parent's stream,
@@ -431,6 +442,7 @@ impl From<SpawnOptions> for (SandboxOptions, SandboxSpawnOptions) {
                 windows_com: options.windows_com,
                 windows_instrumentation: options.windows_instrumentation,
                 windows_skip_ungranted: options.windows_skip_ungranted,
+                windows_process_container: options.windows_process_container,
             },
             SandboxSpawnOptions {
                 cwd: options.cwd,
@@ -449,7 +461,7 @@ fn to_napi_err(e: guardrail::Error) -> Error {
 /// A reusable, pre-initialized sandbox.
 #[napi]
 pub struct Sandbox {
-    backend: Arc<PlatformBackend>,
+    built: BuiltSandbox,
 }
 
 #[napi]
@@ -475,7 +487,7 @@ impl Sandbox {
         options: Option<SandboxSpawnOptions>,
     ) -> Result<SandboxChild> {
         spawn_with_backend(
-            Arc::clone(&self.backend),
+            self.built.backend.as_ref(),
             command,
             args,
             options.unwrap_or_default(),
@@ -485,7 +497,8 @@ impl Sandbox {
     /// Explain which filesystem rule decides `right` at `path`.
     #[napi]
     pub fn explain(&self, path: String, right: JsFsRight) -> Result<JsFsExplanation> {
-        self.backend
+        self.built
+            .backend
             .explain(std::path::Path::new(&path), right.into())
             .map(Into::into)
             .map_err(to_napi_err)
@@ -496,23 +509,13 @@ impl Sandbox {
     /// platforms.
     #[napi(getter)]
     pub fn windows_ungranted(&self) -> Vec<UngrantedPath> {
-        #[cfg(windows)]
-        let ungranted = self
-            .backend
-            .ungranted()
-            .iter()
-            .map(|(path, err)| UngrantedPath {
-                path: path.to_string_lossy().into_owned(),
-                reason: err.to_string(),
-            });
-        #[cfg(not(windows))]
-        let ungranted = std::iter::empty();
-        ungranted.collect()
+        self.built.ungranted.clone()
     }
 }
 
 /// An allowed path that a Windows sandbox could not open to its children.
 #[napi(object)]
+#[derive(Clone)]
 pub struct UngrantedPath {
     /// The path, as its rule has it.
     pub path: String,
@@ -521,7 +524,34 @@ pub struct UngrantedPath {
 }
 
 pub struct BuiltSandbox {
-    backend: PlatformBackend,
+    backend: Box<dyn Backend + Send + Sync>,
+    ungranted: Vec<UngrantedPath>,
+}
+
+impl BuiltSandbox {
+    fn build(options: SandboxOptions) -> Result<Self> {
+        #[cfg(windows)]
+        if options.windows_process_container == Some(true) {
+            let config = build_config(options)?;
+            let backend = guardrail::ProcessContainerBackend::new(config).map_err(to_napi_err)?;
+            return Ok(Self {
+                backend: Box::new(backend),
+                ungranted: Vec::new(),
+            });
+        }
+        let backend = PlatformBackend::new(build_config(options)?).map_err(to_napi_err)?;
+        #[cfg(windows)]
+        let ungranted = backend.ungranted().iter().map(|(path, err)| UngrantedPath {
+            path: path.to_string_lossy().into_owned(),
+            reason: err.to_string(),
+        });
+        #[cfg(not(windows))]
+        let ungranted = std::iter::empty();
+        Ok(Self {
+            ungranted: ungranted.collect(),
+            backend: Box::new(backend),
+        })
+    }
 }
 
 pub struct BuildSandboxTask {
@@ -533,16 +563,11 @@ impl Task for BuildSandboxTask {
     type JsValue = Sandbox;
 
     fn compute(&mut self) -> Result<Self::Output> {
-        let options = std::mem::take(&mut self.options);
-        let config = build_config(options)?;
-        let backend = PlatformBackend::new(config).map_err(to_napi_err)?;
-        Ok(BuiltSandbox { backend })
+        BuiltSandbox::build(std::mem::take(&mut self.options))
     }
 
     fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
-        Ok(Sandbox {
-            backend: Arc::new(output.backend),
-        })
+        Ok(Sandbox { built: output })
     }
 }
 
@@ -557,6 +582,17 @@ impl Task for BuildSandboxTask {
 #[napi]
 pub fn probe_support() -> Result<()> {
     PlatformBackend::probe_support().map_err(to_napi_err)
+}
+
+/// Windows only: whether this Windows has the process containers that the option
+/// `windowsProcessContainer` chooses. Updates of Windows 11 from August 2026 on
+/// brought them. Throws on non-Windows platforms.
+#[napi]
+pub fn windows_process_container_supported() -> Result<bool> {
+    #[cfg(windows)]
+    return Ok(guardrail::ProcessContainerBackend::probe_support().is_ok());
+    #[cfg(not(windows))]
+    Err(windows_only("windowsProcessContainerSupported"))
 }
 
 /// Windows only: whether the machine is set up for sandboxes, which takes
@@ -623,13 +659,12 @@ pub fn spawn(
     options: Option<SpawnOptions>,
 ) -> Result<SandboxChild> {
     let (sandbox_options, launch) = options.unwrap_or_default().into();
-    let config = build_config(sandbox_options)?;
-    let backend = PlatformBackend::new(config).map_err(to_napi_err)?;
-    spawn_with_backend(Arc::new(backend), command, args, launch)
+    let built = BuiltSandbox::build(sandbox_options)?;
+    spawn_with_backend(built.backend.as_ref(), command, args, launch)
 }
 
 fn spawn_with_backend(
-    backend: Arc<PlatformBackend>,
+    backend: &dyn Backend,
     command: String,
     args: Option<Vec<String>>,
     launch: SandboxSpawnOptions,
