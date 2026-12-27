@@ -39,6 +39,9 @@
 //! `windows-skip-ungranted`) parse everywhere and are ignored by backends
 //! that have no equivalent, so one policy file stays portable.
 //!
+//! On Windows, `--process-container` runs the command in the process container of
+//! Windows 11 (`ProcessContainerBackend`) instead, or fails where there is none.
+//!
 //! The child inherits this process's working directory and standard streams.
 //! Its environment is exactly the policy's `env` table, so on Windows a bare
 //! program name resolves against that `PATH` and never the parent's.
@@ -59,6 +62,11 @@ struct Cli {
     /// TOML file describing the sandbox policy.
     #[arg(short, long, value_name = "FILE")]
     config: PathBuf,
+
+    /// Use the process container of Windows 11.
+    #[cfg(windows)]
+    #[arg(long)]
+    process_container: bool,
 
     /// Program to run confined, followed by its arguments.
     #[arg(last = true, required = true, value_name = "PROGRAM")]
@@ -87,6 +95,12 @@ fn run() -> Result<ExitStatus, Box<dyn Error>> {
     let mut command = SandboxCommand::new(argv.next().ok_or("no program to run")?);
     command.args = argv.collect();
 
+    #[cfg(windows)]
+    let backend: Box<dyn Backend> = match cli.process_container {
+        true => Box::new(guardrail::ProcessContainerBackend::new(config)?),
+        false => Box::new(PlatformBackend::new(config)?),
+    };
+    #[cfg(not(windows))]
     let backend = PlatformBackend::new(config)?;
     let mut child = backend.spawn(command)?;
     Ok(child.wait()?)

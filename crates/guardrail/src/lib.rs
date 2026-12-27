@@ -28,6 +28,12 @@
 //! See each backend crate's documentation for the platform's exact semantics
 //! and limits.
 //!
+//! Windows has a second backend, `ProcessContainerBackend`, for the sandbox that
+//! is part of Windows 11. An application chooses it explicitly, and
+//! `ProcessContainerBackend::probe_support()` says whether the machine has it. It
+//! enforces `fs` and `network` by the process container, refuses the `windows_*`
+//! fields, and is otherwise like the other.
+//!
 //! # Features
 //!
 //! - `serde` (off by default) — forwards `guardrail-core/serde`, deriving
@@ -43,6 +49,11 @@ pub use guardrail_macos::MacosBackend as PlatformBackend;
 
 #[cfg(windows)]
 pub use guardrail_windows::WindowsBackend as PlatformBackend;
+
+/// Windows only: the backend for the process container of Windows 11, for an
+/// application to choose in place of [`PlatformBackend`].
+#[cfg(windows)]
+pub use guardrail_windows::ProcessContainerBackend;
 
 /// Windows only: what the machine lacks of the setup that `guardrail-host-setup`
 /// makes, and removal of what guardrail leaves on the host for a user.

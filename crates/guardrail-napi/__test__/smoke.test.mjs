@@ -277,6 +277,27 @@ test('refuses an allowed path it cannot open on Windows, or names it', { skip: p
   assert.deepEqual(others, [])
 })
 
+test('uses the process container of Windows 11 where there is one, and nothing else', { skip: process.platform !== 'win32' }, async () => {
+  const { SystemRoot, LOCALAPPDATA } = process.env
+  const options = {
+    env: { SystemRoot, LOCALAPPDATA, PATH: `${SystemRoot}\\System32` },
+    windowsProcessContainer: true,
+  }
+  if (!guardrail.windowsProcessContainerSupported()) {
+    await assert.rejects(guardrail.Sandbox.build(options), /no process containers/)
+    assert.throws(() => guardrail.spawn('cmd', ['/c', 'exit', '0'], options), /no process containers/)
+    return
+  }
+  const child = guardrail.spawn('cmd', ['/c', 'echo %LOCALAPPDATA%'], { ...options, stdout: 'pipe' })
+  const [output, result] = await Promise.all([text(child.stdout), child.wait()])
+  assert.equal(result.code, 0)
+  assert.match(output, /\\Packages\\sandbox\./)
+  await assert.rejects(
+    guardrail.Sandbox.build({ ...options, windowsCom: true }),
+    /does not take the option windows_com/,
+  )
+})
+
 // ---- streamed stdio (stdin/stdout/stderr: 'pipe' | 'ignore') ----
 
 const isWindows = process.platform === 'win32'

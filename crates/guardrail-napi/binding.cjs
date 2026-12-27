@@ -604,3 +604,4 @@ module.exports.JsStdioMode = nativeBinding.JsStdioMode
 module.exports.UserNamespacePolicy = nativeBinding.UserNamespacePolicy
 module.exports.JsUserNamespacePolicy = nativeBinding.JsUserNamespacePolicy
 module.exports.windowsHostSetupConfigured = nativeBinding.windowsHostSetupConfigured
+module.exports.windowsProcessContainerSupported = nativeBinding.windowsProcessContainerSupported

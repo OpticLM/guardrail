@@ -590,7 +590,7 @@ if (!nativeBinding) {
   throw new Error(`Failed to load native binding`)
 }
 
-const { Sandbox, SandboxChild, cleanupWindowsNamespace, cleanupWindowsUser, FsAccessKind, JsFsAccessKind, FsRight, JsFsRight, NetworkPolicy, JsNetworkPolicy, probeSupport, spawn, StdioMode, JsStdioMode, UserNamespacePolicy, JsUserNamespacePolicy, windowsHostSetupConfigured } = nativeBinding
+const { Sandbox, SandboxChild, cleanupWindowsNamespace, cleanupWindowsUser, FsAccessKind, JsFsAccessKind, FsRight, JsFsRight, NetworkPolicy, JsNetworkPolicy, probeSupport, spawn, StdioMode, JsStdioMode, UserNamespacePolicy, JsUserNamespacePolicy, windowsHostSetupConfigured, windowsProcessContainerSupported } = nativeBinding
 export { Sandbox }
 export { SandboxChild }
 export { cleanupWindowsNamespace }
@@ -608,3 +608,4 @@ export { JsStdioMode }
 export { UserNamespacePolicy }
 export { JsUserNamespacePolicy }
 export { windowsHostSetupConfigured }
+export { windowsProcessContainerSupported }
