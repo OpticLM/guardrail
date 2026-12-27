@@ -223,7 +223,7 @@ fn wide_null(value: &str) -> Vec<u16> {
     OsStr::new(value).encode_wide().chain([0]).collect()
 }
 
-fn hresult(result: i32) -> io::Result<()> {
+pub(crate) fn hresult(result: i32) -> io::Result<()> {
     const CODE: i32 = 0xffff;
     if result < 0 {
         return Err(io::Error::from_raw_os_error(result & CODE));

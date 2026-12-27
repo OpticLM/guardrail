@@ -141,6 +141,13 @@ fn main() {
                 exit(3);
             }
         }
+        "execute-file" => {
+            // The program's own exit code does not matter.
+            if let Err(err) = std::process::Command::new(required_arg(&args, 2)).output() {
+                eprintln!("execute-file failed: {err}");
+                exit(3);
+            }
+        }
         "rename-file" => {
             let from = required_arg(&args, 2);
             let to = required_arg(&args, 3);
@@ -291,7 +298,7 @@ fn main() {
         }
         _ => {
             eprintln!(
-                "usage: guardrail-windows-probe <echo-env|check-env|echo-stdio|stdin-echo|read-handle|alloc|spin|read-file|delayed-read-file|write-file|write-nul|overwrite-file|delete-file|rename-file|etw-register|com-initialize|tls-credentials|tcp-connect|tcp-bind [host]> ..."
+                "usage: guardrail-windows-probe <echo-env|check-env|echo-stdio|stdin-echo|read-handle|alloc|spin|read-file|delayed-read-file|write-file|write-nul|overwrite-file|delete-file|execute-file|rename-file|etw-register|com-initialize|tls-credentials|tcp-connect|tcp-bind [host]> ..."
             );
             exit(2);
         }

@@ -302,7 +302,7 @@ fn named(what: String, root: &Path) -> OsString {
 
 /// Canonicalize every declared rule while preserving declaration order and
 /// rule indices for policy explanation.
-fn canonical_policy(fs: &[FsAccess]) -> io::Result<Vec<FsAccess>> {
+pub(crate) fn canonical_policy(fs: &[FsAccess]) -> io::Result<Vec<FsAccess>> {
     fs.iter()
         .map(|rule| {
             let (path, _, _) = split_rule(rule);
@@ -354,6 +354,10 @@ fn with_rule_path(rule: &FsAccess, path: PathBuf) -> FsAccess {
         FsAccess::ExecuteAllow(_) => FsAccess::ExecuteAllow(path),
         FsAccess::ExecuteDeny(_) => FsAccess::ExecuteDeny(path),
     }
+}
+
+pub(crate) fn rule_path(rule: &FsAccess) -> &Path {
+    split_rule(rule).0
 }
 
 fn split_rule(rule: &FsAccess) -> (&Path, FsRight, RuleEffect) {
