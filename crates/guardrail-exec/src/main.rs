@@ -35,8 +35,8 @@
 //! ```
 //!
 //! Platform-specific fields (`linux-unix-sockets`, `darwin-sandbox-profiles`,
-//! `windows-cache-namespace`, `windows-manifest-dir`,
-//! `windows-acl-verification`) parse everywhere and are ignored by backends
+//! `windows-cache-namespace`, `windows-com`, `windows-instrumentation`,
+//! `windows-skip-ungranted`) parse everywhere and are ignored by backends
 //! that have no equivalent, so one policy file stays portable.
 //!
 //! The child inherits this process's working directory and standard streams.

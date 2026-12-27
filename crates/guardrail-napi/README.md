@@ -1070,55 +1070,102 @@ on Windows Server 2025 (10.0.26100) x64, as a standard user, with PowerShell
 
 On Windows the child runs in a Less-Privileged AppContainer inside a Job
 Object. `fs` allow rules append additive, inheritable ACL grants to the paths
-you list, for a capability that only children with that rule have; deny rules
-append deny ACEs checked by a restricted token. Everything else is denied by
-the AppContainer itself.
+you list, for a capability that only children with that rule have; a deny rule
+beneath such a path marks its tree, and the grant does not hold where the mark
+is. Everything else is denied by the AppContainer itself.
+
+Guardrail sets nothing on its own that a program may need besides: the
+environment, a home directory, COM, and event tracing are all yours to give.
+Read [Required Environment](#required-environment) before the first spawn.
+
+### Required Environment
+
+The child's environment is exactly `env`; nothing is inherited, and guardrail
+adds nothing. These variables are a must:
+
+| Variable | Value | Without it |
+| --- | --- | --- |
+| `SystemRoot` | the host's | Windows does not create the process: `ERROR_ENVVAR_NOT_FOUND` (203) |
+| `LOCALAPPDATA` | the host's | the same. The child sees another value, because Windows points `LOCALAPPDATA`, `TEMP`, and `TMP` into the AppContainer's own directory |
+| `USERPROFILE` | a directory of yours that the policy lets the child read and write | the same |
+| `APPDATA`, `HOME` | `AppData\Roaming` in that directory, and the directory itself | programs that ask for them fail, or fall back to paths they cannot open |
+| `PATH` | the directories of the programs to run, `C:\Windows\System32` among them | a bare program name is not found: only this `PATH` is searched |
+| `PATHEXT` | the host's | PowerShell finds no program on `PATH` |
+
+**Do not pass the host's own `USERPROFILE` and `APPDATA`.** They do not break
+the spawn, but the child has no access to the real profile, and a program that
+looks for its settings there gets "access denied", which many take for a fatal
+error, git for one. Allowing the real profile instead would open every
+credential in it. With a home of its own, the child
+does not see the user's settings, credentials, and caches, and what it stores
+stays in that directory: give it what it should have, such as a `.gitconfig`,
+and keep the directory for as long as its state should last.
+
+Some programs need more than the environment:
+
+| Option | For |
+| --- | --- |
+| `windowsInstrumentation: true` | PowerShell 7, which crashes as it starts when it cannot register for event tracing |
+| `windowsCom: true` | the .NET SDK's `dotnet` command |
 
 ### One-Time Host Setup
 
-Some objects every real workload touches have system-owned security
-descriptors that no policy option can grant. The `guardrail-host-setup`
-binary (shipped with the `guardrail-windows` crate) applies three grant
-families. Check without elevation, apply with elevation:
+Some objects every real workload touches are not the user's to grant.
+`guardrail-host-setup` opens them, once and elevated, to every sandbox of
+guardrail and to nothing else:
+
+- `NUL`. Without it `anything > nul` fails, and `git` and `go` abort at startup.
+- The mount-point manager. Without it the real path of a file cannot be found
+  (`std::fs::canonicalize`, `GetFinalPathNameByHandleW`), and git and jj exit
+  with "could not determine current directory".
+- The roots of fixed drives and `C:\Users`, to pass through but not to list.
+  Tools look at every directory above the one they work in. The user's own
+  directories above an allowed path get the same when a sandbox is built, which
+  needs no elevation.
+- Directories in `C:\Program Files` that every user can read and run, but whose
+  installer closed them to sandboxes. The official one of Node.js does.
+
+Ship the helper with your app, and give it the path of a file that exists for as
+long as your app is installed:
 
 ```
-guardrail-host-setup --check   # exit 0 = all present, 3 = something absent
-guardrail-host-setup           # run elevated; applies all grants
+guardrail-host-setup --check              # exit 0 = set up, 3 = not
+guardrail-host-setup --install <app>      # elevated
+guardrail-host-setup --uninstall <app>    # not elevated: for your uninstaller
+guardrail-host-setup --remove             # elevated: now, whoever needs it
 ```
 
-- **Null device write** (`\Device\Null`): without it, `anything > nul` fails
-  and `git`/`go` abort at startup. Resets on every boot.
-- **Mount-point-manager access** (`\Device\MountPointManager`): without it,
-  path canonicalization (`std::fs::canonicalize`,
-  `GetFinalPathNameByHandleW`) fails access-denied everywhere in the sandbox,
-  and git/jj exit with "could not determine current directory". Resets on
-  every boot.
-- **System ancestor traverse grants**: non-inheritable traverse+stat ACEs
-  (never list/read) on fixed-drive roots and the user-profile parent
-  (`C:\Users`), because tools like git stat every ancestor of the working
-  directory. These are ordinary NTFS ACEs and persist; this part is one-time.
+`--install` also copies the helper to `C:\Program Files\guardrail` and registers
+a scheduled task that applies the setup again at each boot: Windows makes the
+devices anew then, and programs may have been installed since. Every user can
+start that task without elevation, to have it look right away:
+`schtasks /Run /TN guardrail-host-setup`.
 
-Because the two device grants reset on reboot, register the helper as a boot
-task (elevated, one-time):
+If the setup is missing, sandboxes still spawn, and only the features above
+fail. `windowsHostSetupConfigured()` says from Node whether it is there.
 
-```
-guardrail-host-setup --register    # applies all grants + registers a SYSTEM boot task,
-                                   # which runs a copy in Program Files\guardrail
-guardrail-host-setup --unregister  # removes the boot task
-guardrail-host-setup --revert      # subtracts every grant this helper added
-```
+### Removing Every Trace
 
-If it has not run, sandboxes still spawn — the affected features degrade as
-described above. `windowsHostSetupConfigured()` reports the combined state
-from Node.
+What guardrail changes on a computer is in two places, and both can be undone:
 
-Guardrail itself stamps the same traverse grant on the *user-owned* ancestors
-of every allow root when a sandbox is built (unprivileged, idempotent, sticky),
-so only the system-owned ancestors need the helper.
+- **The machine's part** is the setup above. The scheduled task takes it all
+  back, itself included, when no `<app>` that it was installed for is left. So a
+  deleted app costs nothing but the next boot, and other apps that use guardrail
+  keep the setup.
+- **The user's part** is what policies put on directories (see
+  [Persistent ACLs](#persistent-acls)) and the AppContainer profiles. Guardrail
+  lists it in `HKEY_CURRENT_USER\Software\guardrail`, and
+  `cleanupWindowsUser()` removes all of it, the list included.
 
-All three grants widen what any AppContainer on the host can reach (NUL
-read/write, mount-point DOS-name queries, traverse/stat of the granted
-ancestors). None of them weakens guardrail's own policy checks.
+`guardrail-host-setup --uninstall <app>` does both: it cleans up for the user who
+runs it, waits up to ten minutes for `<app>` to be gone for good, and starts the
+task. Removing can take as long as granting did, and an uninstaller cannot
+delete a program that runs. So have your uninstaller start a copy of the helper
+from elsewhere, with a working directory outside the app's, and not wait for it.
+
+A directory that was renamed after a policy was about it keeps its entries. They
+open nothing: no program can have the capability they name except by a policy
+for the former path.
 
 ### Persistent ACLs
 
@@ -1133,19 +1180,23 @@ shared by every sandbox and process of this computer:
   different.
 - An entry opens nothing by itself. A child gets the access of its own
   sandbox's rules, and none that another sandbox was given.
-- Entries are **not** removed when a sandbox or process exits.
+- Entries are **not** removed when a sandbox or process exits. See
+  [Removing Every Trace](#removing-every-trace).
 - A file that was moved or hard-linked into a directory (package managers do
   that) keeps the permissions of where it was. `Sandbox.build` finds such files
   in the directories its policy lets the child write, and those it denies, and
-  brings them under the rule. A sandbox that is already built does not see them
-  until another one is, so build a sandbox anew for each session rather than
-  keep one forever.
+  brings them under the rule, which takes about a tenth of a second for 8,000
+  files. A sandbox that is already built does not see them until another one is,
+  so build a sandbox anew for each session rather than keep one forever.
 - A directory that is moved away keeps its entries too: a sandbox with a rule
   for its former path still reaches it where it is now.
 - Changing the permissions of a path takes its owner or an administrator. An
-  allowed path that this user may not change stays closed, the rest of the
-  policy holds, and `sandbox.windowsUngranted` lists the path with the reason.
-  A deny rule that cannot be applied fails the build.
+  allowed path that this user may not change fails the build. With
+  `windowsSkipUngranted: true` it stays closed instead, the rest of the policy
+  holds, and `sandbox.windowsUngranted` lists the path with the reason.
+- A deny rule that cannot be applied always fails the build. That includes one
+  for a path that Windows opens to every AppContainer, such as those in
+  `C:\Program Files`.
 
 `windowsCacheNamespace` names the AppContainer profile the children run in.
 Children of one namespace share the profile's directory, where Windows points
@@ -1156,16 +1207,14 @@ once its children have ended.
 ### Baseline Policy
 
 Windows itself lets every AppContainer read and run what is in `C:\Windows` and
-in most of `C:\Program Files`, so neither needs a rule. Some installers close
-their directory in `C:\Program Files`: the official one of Node.js does, and
-then only an administrator can grant it. Grant your workspace and the specific
-tool installations you need:
+in most of `C:\Program Files`, and the host setup opens the rest, so neither
+needs a rule. Grant your workspace and the specific tool installations you need:
 
 ```js
 import { mkdir } from 'node:fs/promises'
 
 await mkdir(workRoot, { recursive: true })
-await mkdir(`${workRoot}\\home`, { recursive: true })
+await mkdir(`${workRoot}\\home\\AppData\\Roaming`, { recursive: true })
 await mkdir(`${workRoot}\\tmp`, { recursive: true })
 
 const fs = [
@@ -1174,27 +1223,20 @@ const fs = [
   { kind: 'execute-allow', path: workRoot },
 ]
 
+// See Required Environment.
 const env = {
-  // AppContainer process creation itself needs these three; spawning fails
-  // with ERROR_ENVVAR_NOT_FOUND (203) without them.
   SystemRoot: process.env.SystemRoot,
   LOCALAPPDATA: process.env.LOCALAPPDATA,
   USERPROFILE: `${workRoot}\\home`,
-
-  // Point HOME inside the workspace so tools read/write their config there
-  // instead of failing on the (denied) real profile.
+  APPDATA: `${workRoot}\\home\\AppData\\Roaming`,
   HOME: `${workRoot}\\home`,
   PATH: `${process.env.SystemRoot}\\System32`,
-  // PowerShell finds no program on PATH without it.
   PATHEXT: process.env.PATHEXT,
 }
 ```
 
 Notes:
 
-- The child's environment is exactly `env` — nothing is inherited. Bare
-  program names resolve against this `env.PATH` only, so `spawn('cmd', ...)`
-  requires `C:\Windows\System32` in it.
 - `write-allow` includes delete and rename (`DELETE` is part of the write
   masks), and a `write-deny` denies deletion too. A write grant also carries
   `FILE_READ_ATTRIBUTES` — metadata only — because Windows file opens
@@ -1225,12 +1267,21 @@ Tested result: `findstr`, `dir`, `echo … > nul`, and a
 ### PowerShell 7
 
 PowerShell from its installer is in `C:\Program Files`, so it needs no rule. It
-runs programs such as `git` when `PATH` and `PATHEXT` are set:
+crashes as it starts unless it can register for event tracing, which takes
+`windowsInstrumentation`. It runs programs such as `git` when `PATH` and
+`PATHEXT` are set:
 
 ```js
 const pwsh = `${process.env.ProgramFiles}\\PowerShell\\7\\pwsh.exe`
 
-await sandbox.spawn(pwsh, ['-NoProfile', '-Command', 'Get-ChildItem'], {
+const pwshSandbox = await Sandbox.build({
+  fs,
+  env,
+  network: 'deny',
+  windowsInstrumentation: true,
+})
+
+await pwshSandbox.spawn(pwsh, ['-NoProfile', '-Command', 'Get-ChildItem'], {
   cwd: workRoot,
 }).wait()
 ```
@@ -1346,13 +1397,12 @@ Tested result: `go version` and `go build` completed successfully.
 ### Known Limitations
 
 - msys2-runtime binaries fail to start (see the Git section).
-- The TLS of Windows (schannel), which `curl.exe`, PowerShell, and .NET use,
-  serves no child of a policy with a deny rule: it fails with
-  `SEC_E_NO_CREDENTIALS`. Without a deny rule it works. Programs that bring
-  their own TLS, such as Node.js, Python, and `git.exe` with OpenSSL, are
-  unaffected.
-- Python 3.12.4 and later make temporary directories that admit only the user,
-  not the AppContainer, so `pip install` and `python -m venv` fail.
+- Python 3.12.4 and later cannot make a private directory in a sandbox.
+  `tempfile.mkdtemp` gives it permissions that name the user, but not the
+  AppContainer, so the child cannot enter what it has just made. `pip install`,
+  `python -m venv`, and building a package from source fail at that, and no
+  policy can help: the permissions are Python's own choice. `uv venv`,
+  `uv pip install` of wheels, and `python -m venv --without-pip` work.
 - Standard streams are inherited by default. Set per-spawn `stdin`/`stdout`/
   `stderr` to `'pipe'` to expose Node `Writable`/`Readable` streams, or to
   `'ignore'` to connect the platform null device. `wait()` reports exit status
@@ -1547,6 +1597,8 @@ marked *ignored* is an honest no-op there.
 | `darwinSandboxProfiles` | ignored | trusted `.sb` policy imports that can grant access absent from `fs`/`network` | ignored |
 | `windowsCacheNamespace` | ignored | ignored | AppContainer profile the children run in |
 | `windowsCom` | ignored | ignored | opt-in: children may use COM (`lpacCom` capability) |
+| `windowsInstrumentation` | ignored | ignored | opt-in: children may register for event tracing (`lpacInstrumentation` capability) |
+| `windowsSkipUngranted` | ignored | ignored | opt-in: allow rules this user cannot grant are skipped instead of failing the build |
 
 Linux applies the following exact-runtime-ABI behavior:
 
@@ -1642,11 +1694,12 @@ objects and profile directory are not isolated from each other.
 - `linuxUnixSockets` is Linux-only and ignored on macOS and Windows. On Linux
   it is enforced only on Landlock ABI v9+ and ignored without path validation
   on older ABIs.
-- `windowsCacheNamespace` and `windowsCom` are Windows-only and ignored on Linux
-  and macOS; see the [Windows Setup Guide](#windows-setup-guide).
+- `windowsCacheNamespace`, `windowsCom`, `windowsInstrumentation`, and
+  `windowsSkipUngranted` are Windows-only and ignored on Linux and macOS; see
+  the [Windows Setup Guide](#windows-setup-guide).
 - `sandbox.windowsUngranted` is empty on Linux and macOS.
-- `windowsHostSetupConfigured()` and `cleanupWindowsNamespace(namespace?)` are
-  Windows-only and throw on other platforms.
+- `windowsHostSetupConfigured()`, `cleanupWindowsNamespace(namespace?)`, and
+  `cleanupWindowsUser()` are Windows-only and throw on other platforms.
 - `darwinSandboxProfiles` is macOS-only and ignored on Linux and Windows. On
   macOS, imports are trusted policy that can grant access absent from `fs` and
   `network`.

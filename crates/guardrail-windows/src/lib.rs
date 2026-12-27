@@ -37,33 +37,19 @@
 //! * The child is a Less-Privileged AppContainer (LPAC), so grants to
 //!   `ALL APPLICATION PACKAGES` do not satisfy its AppContainer-side access
 //!   check. What Windows keeps closed to an LPAC takes a capability: every
-//!   child has `registryRead` (Winsock's catalog) and `lpacInstrumentation`
-//!   (registering an ETW provider, without which PowerShell 7 crashes as it
-//!   starts), network-enabled policies add `lpacCryptoServices`,
-//!   `lpacIdentityServices` and the network capabilities, and
-//!   `windows_com` adds `lpacCom`. Any host object that grants one of those
+//!   child has `registryRead` (Winsock's catalog), network-enabled policies add
+//!   `lpacCryptoServices`, `lpacIdentityServices` and the network capabilities,
+//!   `windows_com` adds `lpacCom`, and `windows_instrumentation` adds
+//!   `lpacInstrumentation`. Any host object that grants one of those
 //!   capabilities can be reached when the user side also passes.
-//! * AppContainer-side access checks do not honor deny ACEs, so allowing and
-//!   denying go through different SIDs. An allow rule grants a capability SID,
-//!   which the AppContainer-side check asks for. A deny rule denies a private
-//!   SID that the child's token has as a restricting SID, which the
-//!   conventional check asks for. An allow beneath a denied ancestor also grants
-//!   the denied rights back to a restricting SID of its own — explicit ACEs
-//!   precede inherited ACEs in the canonical DACL order, so the grant is
-//!   consumed before the ancestor's inherited deny is reached. Both checks must
-//!   pass, so a deny vetoes package and capability grants. Inheritable ACEs
-//!   cover existing and future descendants of an existing policy root that
-//!   participate in inheritance.
-//! * A deny directory is rejected if its existing tree contains a reparse
-//!   point, null DACL, or protected descendant DACL. This keeps inheritance
-//!   fail-closed without traversing a junction target or snapshotting host
-//!   security descriptors.
-//! * ACLs attach to the existing policy root object. If trusted host code
-//!   deletes and recreates that root while the sandbox is active, the new
-//!   object is not protected by the old root's ACEs.
+//! * ACEs and marks attach to the existing policy root object. If trusted host
+//!   code deletes and recreates a denied root while the sandbox is active, the
+//!   new object is not denied. A child that may write above a denied directory
+//!   can rename one that it is in: the denial goes along, and does not cover what
+//!   the child puts in the former place.
 //! * Write rules include deletion: a write grant carries `DELETE` so the child
-//!   can delete and rename within writable trees, and a write deny denies
-//!   `DELETE` too. `FILE_DELETE_CHILD` is never granted, so a write-denied
+//!   can delete and rename within writable trees, and a write deny takes
+//!   `DELETE` away too. `FILE_DELETE_CHILD` is never granted, so a write-denied
 //!   descendant cannot be removed through its parent directory either. Write
 //!   grants also carry `FILE_READ_ATTRIBUTES` (file metadata, not content):
 //!   kernel32 file opens implicitly request it, so a write grant without it
@@ -75,30 +61,38 @@
 //!
 //! # Policy ACEs
 //!
-//! The SID in an ACE of a rule is made from the rule: its effect, its rights,
-//! and its canonical path. A child has the access of a policy because its token
-//! has the SIDs of that policy's rules, and no others. So every sandbox with
-//! the same rule for a path shares one ACE there, whatever else is in its
-//! policy, and only the first one on a host writes it.
+//! The capability in an ACE is made from its rule: the rights, the canonical
+//! path, and the denials beneath it. A child has the access of a policy because
+//! its token has the capabilities of that policy's rules, and no others. So
+//! every sandbox with the same rule for a path shares one ACE there, whatever
+//! else is in its policy, and only the first one on a host writes it.
 //!
-//! * The first sandbox with a rule rewrites the DACLs of the whole tree beneath
-//!   its path. For 18,000 files that took 3 seconds, and 14 when Windows had
-//!   not read them since it started. A later sandbox finds the ACE there. If
+//! The access check of an AppContainer passes over ACEs that deny. A deny rule
+//! beneath an allowed path therefore puts a *mark* on its tree, a resource
+//! attribute that is inherited like an ACE, and the ACE of the allowed path has a
+//! condition: it holds only where the mark is missing. A sandbox without the
+//! deny rule has another ACE there, without the condition.
+//!
+//! * The first sandbox with a rule rewrites the permissions of the whole tree
+//!   beneath its path. For 18,000 files that took 3 seconds, and 14 when Windows
+//!   had not read them since it started. A later sandbox finds the ACE there. If
 //!   writing was interrupted, the next one starts over.
-//! * A file that was moved or hard-linked into a tree keeps the DACL of where it
-//!   was, so building a sandbox walks the trees its policy lets the child write,
-//!   and those it denies, and brings such files under the rule. A sandbox that
-//!   is already built does not see them until another one is.
+//! * A file that was moved or hard-linked into a tree keeps the permissions of
+//!   where it was, so building a sandbox walks the trees its policy lets the
+//!   child write, and those it denies, and brings such files under the rule. A
+//!   sandbox that is already built does not see them until another one is.
 //! * The same holds for a tree that is moved away: a sandbox with a rule for its
 //!   former path still reaches it where it is now.
-//! * ACEs are persistent host state and are never removed. They name SIDs that
-//!   no token has except those guardrail makes, and [`cleanup_namespace`] leaves
-//!   them alone, since other sandboxes may share them.
 //! * A path that Windows itself opens to every LPAC, such as `C:\Program Files`
-//!   and most of what is in it, gets no ACE for a read or execute rule.
-//! * An allowed path whose DACL this user may not change stays closed, and
-//!   [`WindowsBackend::ungranted`] names it. A deny rule that cannot be applied
-//!   is an error.
+//!   and most of what is in it, gets no ACE for a read or execute rule. It cannot
+//!   be denied either: a deny rule for what every sandbox can open is an error,
+//!   as is one for a file that has no DACL.
+//! * An allowed path whose DACL this user may not change is an error, or stays
+//!   closed with `windows_skip_ungranted`; [`WindowsBackend::ungranted`] then
+//!   names it.
+//! * ACEs, marks, and AppContainer profiles stay when a sandbox is dropped, since
+//!   others may share them. `HKEY_CURRENT_USER\Software\guardrail` lists what was
+//!   changed for this user, and [`cleanup_user`] removes all of it.
 //!
 //! # In-band denial contract
 //!
@@ -119,46 +113,31 @@
 //!
 //! # Host setup (`guardrail-host-setup`)
 //!
-//! Some objects a real workload touches sit outside anything a policy can
-//! grant, because their security descriptors are system-owned. The
-//! `guardrail-host-setup` binary (also exposed as library functions) applies
-//! three grant families; without them the corresponding features degrade as
-//! described. `--check` reports their presence unprivileged; applying needs
-//! elevation.
+//! Some objects that every real workload touches are not the user's to grant.
+//! `guardrail-host-setup --install <app>`, run once and elevated, opens them to
+//! every sandbox, by an ACE for a capability that only tokens made here have:
 //!
-//! * **Null device** (`\Device\Null`): its default DACL grants no package SID
-//!   and no restricting-SID write, so a sandboxed child cannot even open
-//!   `NUL`. Symptoms without the grant: `cmd ... > nul` fails, `go` and `git`
-//!   abort on startup. Resets on every boot — re-run the helper per boot (a
-//!   scheduled boot task is the intended host).
-//! * **Mount-point manager** (`\Device\MountPointManager`):
-//!   `GetFinalPathNameByHandleW(VOLUME_NAME_DOS)` — behind
-//!   `std::fs::canonicalize` and git's/jj's cwd resolution — queries it, and
-//!   its DACL grants no package SID. Symptom without the grant: "could not
-//!   determine current directory" from git/jj and `fs::canonicalize`
-//!   access-denied everywhere. Resets on every boot.
-//! * **System ancestor traverse grants**: sticky, non-inheritable
-//!   traverse+stat ACEs (`FILE_EXECUTE | FILE_READ_ATTRIBUTES | READ_CONTROL
-//!   | SYNCHRONIZE`, never `FILE_LIST_DIRECTORY`) for
-//!   `ALL RESTRICTED APPLICATION PACKAGES` on fixed-drive roots and the
-//!   user-profile parent. Tools stat every ancestor of their working
-//!   directory (git repo discovery, `cmd`'s `dir`/`del`); user-profile
-//!   ancestors carry no package ACEs at all. NTFS ACEs persist across
-//!   reboots, so this part is one-time. The backend itself stamps the same
-//!   grant best-effort on the *user-owned* ancestors of every allow root at
-//!   policy application (unprivileged, idempotent, silently skipping roots it
-//!   cannot write), so only the system-owned ancestors need the helper.
+//! * `NUL`. Without it `cmd ... > nul` fails, and `go` and `git` abort on startup.
+//! * The mount-point manager, which `GetFinalPathNameByHandleW` asks for the
+//!   letter of a drive. Without it `std::fs::canonicalize` is access-denied
+//!   everywhere, and git and jj "could not determine current directory".
+//! * The roots of fixed drives and `C:\Users`, to pass through and look at, but
+//!   not to list: tools look at every ancestor of their working directory. The
+//!   user's own directories above an allowed path get the same ACE when a sandbox
+//!   is built.
+//! * Directories in `C:\Program Files`, down to `<vendor>\<program>`, that every
+//!   user can read and run, but whose installer cut them off from the ACE that
+//!   opens the rest of `C:\Program Files` to every LPAC. The one of Node.js does.
 //!
-//! Trade-off of all three: they widen what *any* AppContainer on the host can
-//! reach — NUL read/write, mount-point DOS-name queries, and traverse/stat
-//! (not list, not read) of the granted ancestor directories. None of them
-//! weakens guardrail's own policy gates.
+//! Drivers make the devices anew at each boot, so a scheduled task applies the
+//! setup again then, and to programs installed since. When no `<app>` that the
+//! setup was installed for exists any longer, the task takes it all back and
+//! removes itself. An uninstaller runs `guardrail-host-setup --uninstall <app>`,
+//! unelevated, which calls [`cleanup_user`] and starts the task once `<app>` is
+//! gone. `--check` says whether the machine is set up.
 //!
 //! # Known limitations for real workloads
 //!
-//! * Some installers cut their directory in `C:\Program Files` off from the ACEs
-//!   that open it to every LPAC. The official one of Node.js does, and then only
-//!   an administrator can grant the directory.
 //! * Granting a large shared tree (a package store, another application's
 //!   install root) for the first time briefly perturbs concurrent access-checks
 //!   on it; grant the narrowest directory that works.
@@ -174,13 +153,13 @@
 //!   keeps its shared state in `\BaseNamedObjects\msys-2.0S5-…`, a directory an
 //!   AppContainer may not create. `git.exe` itself (mingw) is unaffected; git
 //!   features that shell out to `sh.exe`, such as shell hooks, are not usable.
-//! * TLS via schannel (`curl.exe`, PowerShell, .NET) needs a policy without deny
-//!   rules: a deny takes a restricted token, and schannel serves no caller that
-//!   has one (`SEC_E_NO_CREDENTIALS`). Programs that bring their own TLS, such as
-//!   `git.exe` with OpenSSL, Node.js, and Python, are unaffected.
-//! * The .NET SDK's `dotnet` command needs `windows_com`.
-//! * Directories that Python 3.12.4 and later make with `tempfile.mkdtemp` admit
-//!   only the user, not the AppContainer, so `pip install` and `venv` fail.
+//! * PowerShell 7 needs `windows_instrumentation`, and the .NET SDK's `dotnet`
+//!   command `windows_com`.
+//! * Python 3.12.4 and later give a directory made with mode `0o700`, as
+//!   `tempfile.mkdtemp` does, a DACL of its own that names the user, but not the
+//!   AppContainer. The child cannot enter what it made, so `pip install` and
+//!   `python -m venv` fail. No capability passes that DACL. `uv venv`, and
+//!   `uv pip install` of wheels, work.
 //!
 //! # Program resolution
 //!
@@ -208,14 +187,48 @@ mod dacl;
 mod handle;
 mod host;
 mod job;
+mod mark;
 mod process;
+mod record;
 mod sid;
+mod tree;
+
+use std::ffi::OsStr;
+use std::io;
+use std::path::Path;
 
 pub use appcontainer::cleanup_namespace;
 pub use backend::WindowsBackend;
-pub use host::{
-    configure_mount_point_manager_access, configure_null_device_write,
-    configure_system_traverse_grants, mount_point_manager_access_configured,
-    null_device_write_configured, revert_mount_point_manager_access, revert_null_device_write,
-    revert_system_traverse_grants, system_traverse_grants_configured,
-};
+#[doc(hidden)]
+pub use host::known_folder;
+pub use host::{apply_host_setup, missing_host_setup, revert_host_setup};
+
+use record::Record;
+
+/// Remove everything guardrail has left on the host for this user: the ACEs and
+/// marks of every policy, and every AppContainer profile with its directory.
+///
+/// Let every sandbox end first. Goes on after an error, returns the first, and
+/// takes up again what is left when it is called anew.
+///
+/// A directory that was renamed since a policy was about it keeps its ACEs, which
+/// no token can use without a policy for its former path.
+pub fn cleanup_user() -> io::Result<()> {
+    let clean = |path: &OsStr| match acl::clean(Path::new(path)) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(tree::at(Path::new(path), err)),
+        _ => Record::Paths.remove(path),
+    };
+    let mut done: Vec<_> = Record::Paths
+        .entries()?
+        .iter()
+        .map(|path| clean(path))
+        .collect();
+    let profiles = Record::Profiles.entries()?;
+    done.extend(
+        profiles
+            .iter()
+            .map(|profile| appcontainer::delete_profile(&profile.to_string_lossy())),
+    );
+    done.into_iter().collect::<io::Result<()>>()?;
+    record::remove()
+}

@@ -22,10 +22,13 @@ pub struct WindowsBackend {
 impl WindowsBackend {
     /// Create a new Windows backend.
     pub fn new(config: SandboxConfig) -> Result<Self> {
-        let mut applied = acl::apply(&config.fs).map_err(|err| Error::confinement("acl", err))?;
-        let granted = std::mem::take(&mut applied.capabilities);
-        let appcontainer = AppContainer::create(&config, granted)
-            .map_err(|err| Error::confinement("appcontainer", err))?;
+        let mut appcontainer =
+            AppContainer::create(&config).map_err(|err| Error::confinement("appcontainer", err))?;
+        let mut applied = appcontainer
+            .sids()
+            .and_then(|others| acl::apply(&config.fs, config.windows_skip_ungranted, &others))
+            .map_err(|err| Error::confinement("acl", err))?;
+        appcontainer.extend(std::mem::take(&mut applied.capabilities));
         Ok(Self {
             config,
             applied,
@@ -37,10 +40,9 @@ impl WindowsBackend {
     ///
     /// Granting a path changes its permissions, which takes its owner or an
     /// administrator. A path that is neither the user's to change nor open to
-    /// every AppContainer already, such as a toolchain an administrator
-    /// installed outside `C:\Program Files`, stays closed. That costs the child
-    /// what it wanted there and nothing else, so it is not an error; a deny rule
-    /// that cannot be applied is.
+    /// every sandbox already, such as a toolchain an administrator installed
+    /// outside `C:\Program Files`, cannot be granted. It is an error unless
+    /// [`SandboxConfig::windows_skip_ungranted`] is set, and listed here if so.
     pub fn ungranted(&self) -> &[(PathBuf, io::Error)] {
         &self.applied.ungranted
     }
@@ -56,13 +58,7 @@ impl Backend for WindowsBackend {
 
     fn spawn(&self, command: SandboxCommand) -> Result<SandboxChild> {
         let job = job::create(&self.config)?;
-        process::launch(
-            command,
-            &self.config.env,
-            job,
-            &self.appcontainer,
-            &self.applied.restricting,
-        )
+        process::launch(command, &self.config.env, job, &self.appcontainer)
     }
 
     fn explain(&self, path: &Path, right: FsRight) -> Result<FsExplanation> {

@@ -234,6 +234,8 @@ mod tests {
             linux_audit_denials: false,
             windows_cache_namespace: None,
             windows_com: false,
+            windows_instrumentation: false,
+            windows_skip_ungranted: false,
         };
         assert!(config.fs.is_empty());
     }

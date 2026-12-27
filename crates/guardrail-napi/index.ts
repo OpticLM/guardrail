@@ -99,7 +99,7 @@ export class Sandbox {
   }
 
   /**
-   * Windows only: the allowed paths that the child cannot reach all the same,
+   * Windows only: the allowed paths that `windowsSkipUngranted` passed by,
    * because this user may not change their permissions. Empty on other
    * platforms.
    */

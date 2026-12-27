@@ -259,12 +259,17 @@ test('inherits Node standard output and error on Windows', { skip: process.platf
   assert.match(stderr, /^guardrail-stderr-marker\r?$/m)
 })
 
-test('names an allowed path that stays closed on Windows', { skip: process.platform !== 'win32' }, async () => {
+test('refuses an allowed path it cannot open on Windows, or names it', { skip: process.platform !== 'win32' }, async () => {
   // Only TrustedInstaller may change the permissions of a system file.
   const path = `${process.env.SystemRoot}\\System32\\cmd.exe`
-  const sandbox = await guardrail.Sandbox.build({
+  const options = {
     fs: [{ kind: 'write-allow', path }],
     windowsCacheNamespace: 'smoke-ungranted',
+  }
+  await assert.rejects(guardrail.Sandbox.build(options), /cmd\.exe/)
+  const sandbox = await guardrail.Sandbox.build({
+    ...options,
+    windowsSkipUngranted: true,
   })
   const [ungranted, ...others] = sandbox.windowsUngranted
   assert.equal(ungranted.path, path)

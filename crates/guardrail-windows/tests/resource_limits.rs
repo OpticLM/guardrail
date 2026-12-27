@@ -189,6 +189,8 @@ fn builder_with_windows_runtime_env() -> SandboxConfig {
         linux_audit_denials: false,
         windows_cache_namespace: Some(unique_namespace("resource-limits")),
         windows_com: false,
+        windows_instrumentation: false,
+        windows_skip_ungranted: false,
     }
 }
 

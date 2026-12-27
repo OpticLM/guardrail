@@ -1,11 +1,11 @@
 //! Reading and changing the DACLs of files, directories, and devices. Every
-//! permission guardrail sets on the host is set by [`revise`].
+//! ACE guardrail puts on the host is put there by [`revise`].
 //!
 //! Windows has two ways to write a DACL. `SetNamedSecurityInfoW` also rewrites
 //! the DACL of everything beneath a directory, on every call and even when no
 //! inheritable ACE changed: minutes for a drive root or a home directory.
-//! `SetFileSecurityW` writes the one object it names. [`Reach`] chooses between
-//! them.
+//! `SetFileSecurityW` writes the one object it names. The [`Reach`] of the ACEs
+//! that change decides between them.
 
 #![cfg(windows)]
 
@@ -19,13 +19,14 @@ use std::sync::{Mutex, PoisonError};
 
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::Authorization::{
-    DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, SE_FILE_OBJECT,
-    SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1,
+    SE_FILE_OBJECT, SetNamedSecurityInfoW,
 };
 use windows_sys::Win32::Security::{
-    ACE_HEADER, ACL, AddAce, DACL_SECURITY_INFORMATION, GENERIC_MAPPING, GetAce, GetFileSecurityW,
-    GetSecurityDescriptorControl, INHERIT_ONLY_ACE, INHERITED_ACE, InitializeAcl,
-    InitializeSecurityDescriptor, MapGenericMask, NO_INHERITANCE, PSECURITY_DESCRIPTOR,
+    ACE_HEADER, ACL, ATTRIBUTE_SECURITY_INFORMATION, AddAce, DACL_SECURITY_INFORMATION,
+    GENERIC_MAPPING, GetAce, GetFileSecurityW, GetSecurityDescriptorControl,
+    GetSecurityDescriptorDacl, GetSecurityDescriptorSacl, INHERIT_ONLY_ACE, INHERITED_ACE,
+    InitializeAcl, InitializeSecurityDescriptor, MapGenericMask, PSECURITY_DESCRIPTOR,
     SE_DACL_AUTO_INHERIT_REQ, SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED, SECURITY_DESCRIPTOR,
     SUB_CONTAINERS_AND_OBJECTS_INHERIT, SetFileSecurityW, SetSecurityDescriptorControl,
     SetSecurityDescriptorDacl, UNPROTECTED_DACL_SECURITY_INFORMATION,
@@ -33,12 +34,15 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
 };
+use windows_sys::core::BOOL;
 
 use crate::handle::bool_result;
+use crate::mark::Mark;
 use crate::sid::Sid;
 
+pub(crate) const ACL_REVISION: u32 = 2;
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
-const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+const ACCESS_ALLOWED_CALLBACK_ACE_TYPE: u8 = 9;
 
 /// Where an ACE applies, and so what writing it has to touch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,83 +53,90 @@ pub(crate) enum Reach {
     Subtree,
 }
 
-/// Rights allowed or denied to one SID.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Rights allowed to one SID.
+#[derive(Debug, Clone)]
 pub(crate) struct Ace {
     pub(crate) sid: Sid,
-    pub(crate) deny: bool,
     pub(crate) mask: u32,
+    pub(crate) reach: Reach,
+    /// Marks that keep the ACE from holding on an object that has one of them.
+    /// Not known of an ACE that was read.
+    pub(crate) unless: Vec<Mark>,
 }
 
 impl Ace {
-    pub(crate) fn allow(sid: Sid, mask: u32) -> Self {
+    pub(crate) fn new(sid: Sid, mask: u32, reach: Reach) -> Self {
         Self {
             sid,
-            deny: false,
             mask,
+            reach,
+            unless: Vec::new(),
         }
     }
 
-    pub(crate) fn deny(sid: Sid, mask: u32) -> Self {
-        Self {
-            sid,
-            deny: true,
-            mask,
-        }
+    /// Whether `other` allows the same. A SID stands for the marks too.
+    pub(crate) fn is(&self, other: &Self) -> bool {
+        (&self.sid, self.mask, self.reach) == (&other.sid, other.mask, other.reach)
     }
 
-    /// Reads the bytes of an ACE. `None` when it is inherited, or neither a
-    /// plain allow nor a plain deny.
-    fn explicit(bytes: &[u8]) -> io::Result<Option<Self>> {
-        // ACCESS_ALLOWED_ACE and ACCESS_DENIED_ACE: type, flags, u16 size, u32
-        // mask, SID.
-        let deny = match bytes[0] {
-            _ if u32::from(bytes[1]) & INHERITED_ACE != 0 => return Ok(None),
-            ACCESS_ALLOWED_ACE_TYPE => false,
-            ACCESS_DENIED_ACE_TYPE => true,
-            _ => return Ok(None),
+    /// Reads the bytes of an ACE. `None` when it is inherited, or allows nothing.
+    fn explicit(ace: &[u8]) -> io::Result<Option<Self>> {
+        let Some((flags, mask, sid)) = allowed(ace) else {
+            return Ok(None);
         };
-        // SAFETY: an ACE of either type ends in a valid SID.
-        let sid = unsafe { Sid::copied(bytes[8..].as_ptr().cast_mut().cast()) }?;
-        let mask = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-        Ok(Some(Self { sid, deny, mask }))
+        if flags & INHERITED_ACE != 0 {
+            return Ok(None);
+        }
+        // SAFETY: an ACE that allows something has a valid SID past its mask.
+        let sid = unsafe { Sid::copied(sid.as_ptr().cast_mut().cast()) }?;
+        let reach = match flags & SUB_CONTAINERS_AND_OBJECTS_INHERIT {
+            0 => Reach::Object,
+            _ => Reach::Subtree,
+        };
+        Ok(Some(Self::new(sid, mask, reach)))
     }
 
-    /// The entry that makes `SetEntriesInAclW` add this ACE, valid while the
-    /// ACE lives.
-    fn entry(&self, reach: Reach) -> EXPLICIT_ACCESS_W {
-        EXPLICIT_ACCESS_W {
-            grfAccessPermissions: self.mask,
-            grfAccessMode: if self.deny { DENY_ACCESS } else { GRANT_ACCESS },
-            grfInheritance: match reach {
-                Reach::Object => NO_INHERITANCE,
-                Reach::Subtree => SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-            },
-            Trustee: TRUSTEE_W {
-                pMultipleTrustee: ptr::null_mut(),
-                MultipleTrusteeOperation: 0,
-                TrusteeForm: TRUSTEE_IS_SID,
-                TrusteeType: TRUSTEE_IS_UNKNOWN,
-                ptstrName: self.sid.as_psid().cast(),
-            },
-        }
+    fn bytes(&self) -> io::Result<Vec<u8>> {
+        let Self { sid, mask, .. } = self;
+        let flags = match self.reach {
+            Reach::Object => "",
+            Reach::Subtree => "OICI",
+        };
+        let unmarked: Vec<_> = self
+            .unless
+            .iter()
+            .map(|mark| format!("!(Exists @Resource.{mark})"))
+            .collect();
+        sddl_ace(&match &unmarked[..] {
+            [] => format!("D:(A;{flags};{mask:#x};;;{sid})"),
+            unmarked => {
+                let unmarked = unmarked.join(" && ");
+                format!("D:(XA;{flags};{mask:#x};;;{sid};({unmarked}))")
+            }
+        })
     }
 }
 
-/// Take the rights in `revoked` out of the explicit ACEs of the object at
-/// `path`, then add `granted`, in one write. All other ACEs stay as they are.
-///
-/// Always writes, because an interrupted [`Reach::Subtree`] write can leave a
-/// directory right and its descendants wrong.
-pub(crate) fn revise(
-    path: &Path,
-    reach: Reach,
-    revoked: &[Ace],
-    granted: &[Ace],
-) -> io::Result<()> {
-    static WRITES: Mutex<()> = Mutex::new(());
-    let _one_at_a_time = WRITES.lock().unwrap_or_else(PoisonError::into_inner);
+/// The flags, the mask, and what starts with the SID of an ACE that allows
+/// something, be it on a condition.
+fn allowed(ace: &[u8]) -> Option<(u32, u32, &[u8])> {
+    // ACCESS_ALLOWED_ACE and ACCESS_ALLOWED_CALLBACK_ACE: type, flags, u16 size,
+    // u32 mask, SID.
+    let (header, sid) = ace.split_at_checked(8)?;
+    let &[kind, flags, _, _, a, b, c, d] = header else {
+        return None;
+    };
+    matches!(
+        kind,
+        ACCESS_ALLOWED_ACE_TYPE | ACCESS_ALLOWED_CALLBACK_ACE_TYPE
+    )
+    .then(|| (u32::from(flags), u32::from_le_bytes([a, b, c, d]), sid))
+}
 
+/// Take those of the object's own ACEs that allow something, and that `kept`
+/// does not keep, off the object at `path`, and add `granted`, in one write. All
+/// other ACEs stay as they are.
+pub(crate) fn revise(path: &Path, kept: impl Fn(&Ace) -> bool, granted: &[Ace]) -> io::Result<()> {
     let current = Dacl::read(path)?;
     if current.is_null() {
         if granted.is_empty() {
@@ -138,55 +149,59 @@ pub(crate) fn revise(
         )));
     }
 
-    let kept = current.without(revoked)?;
-    let entries: Vec<EXPLICIT_ACCESS_W> = granted.iter().map(|ace| ace.entry(reach)).collect();
-    let mut dacl = ptr::null_mut();
-    // SAFETY: `entries` point into `granted`; both they and `kept` outlive the
-    // call, which allocates `dacl`.
-    win32_status(unsafe {
-        SetEntriesInAclW(
-            entries.len() as u32,
-            entries.as_ptr(),
-            kept.as_ptr().cast(),
-            &mut dacl,
-        )
-    })?;
-    let dacl = LocalAllocation(dacl.cast());
-
-    match reach {
-        // SAFETY: `dacl` holds a valid ACL.
-        Reach::Object => unsafe { current.replace(path, dacl.0.cast()) },
-        // Without the flag an object that was moved keeps the inherited ACEs of
-        // where it came from. A protected DACL has to stay protected.
-        Reach::Subtree => {
-            let inherits = match current.is_protected(path)? {
-                true => 0,
-                false => UNPROTECTED_DACL_SECURITY_INFORMATION,
-            };
-            // SAFETY: nul-terminated path and valid ACL, both live for the call.
-            win32_status(unsafe {
-                SetNamedSecurityInfoW(
-                    wide_null(path).as_ptr(),
-                    SE_FILE_OBJECT,
-                    DACL_SECURITY_INFORMATION | inherits,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    dacl.0.cast(),
-                    ptr::null_mut(),
-                )
-            })
+    let mut reach = Reach::Object;
+    let mut widen = |ace: &Ace| {
+        if ace.reach == Reach::Subtree {
+            reach = Reach::Subtree;
+        }
+    };
+    let (mut explicit, mut inherited) = (Vec::new(), Vec::new());
+    for ace in current.aces()? {
+        if ace
+            .get(1)
+            .is_some_and(|flags| u32::from(*flags) & INHERITED_ACE != 0)
+        {
+            inherited.push(ace.to_vec());
+            continue;
+        }
+        match Ace::explicit(ace)? {
+            Some(allowed) if !kept(&allowed) => widen(&allowed),
+            _ => explicit.push(ace.to_vec()),
         }
     }
+    // In the order Windows keeps, an object's own ACEs come before those it
+    // inherits, and among its own the ones that deny come first.
+    for ace in granted {
+        widen(ace);
+        explicit.push(ace.bytes()?);
+    }
+    explicit.append(&mut inherited);
+    current.write(path, reach, &explicit)
+}
+
+/// Have the object at `path`, and everything beneath it, inherit anew what its
+/// parent hands down.
+pub(crate) fn inherit(path: &Path) -> io::Result<()> {
+    let current = Dacl::read(path)?;
+    let aces: Vec<_> = current.aces()?.into_iter().map(<[u8]>::to_vec).collect();
+    current.write(path, Reach::Subtree, &aces)
 }
 
 /// The DACL of one object, as it was when read.
 pub(crate) struct Dacl {
     /// Points into `descriptor`; null when the object has no DACL.
     acl: *mut ACL,
-    descriptor: LocalAllocation,
+    descriptor: Descriptor,
+}
+
+enum Descriptor {
+    Allocated(LocalAllocation),
+    Stored(Vec<u32>),
 }
 
 impl Dacl {
+    /// With the ACEs of the parent directory told from the object's own, also
+    /// where the object does not say. That takes a look at the parents.
     pub(crate) fn read(path: &Path) -> io::Result<Self> {
         let mut acl = ptr::null_mut();
         let mut descriptor = ptr::null_mut();
@@ -206,26 +221,75 @@ impl Dacl {
         })?;
         Ok(Self {
             acl,
-            descriptor: LocalAllocation(descriptor),
+            descriptor: Descriptor::Allocated(LocalAllocation(descriptor)),
         })
+    }
+
+    /// As it is on disk, and with the object's resource attributes: enough to
+    /// see what it allows, and several times faster than [`Dacl::read`].
+    pub(crate) fn stored(path: &Path) -> io::Result<Self> {
+        /// Enough for most, so that one call does.
+        const LIKELY: usize = 512;
+
+        let path = wide_null(path);
+        let mut descriptor = vec![0u32; LIKELY];
+        loop {
+            let size = size_of_val(descriptor.as_slice()) as u32;
+            let mut needed = 0;
+            // SAFETY: nul-terminated path, and `descriptor` has the stated size.
+            let read = bool_result(unsafe {
+                GetFileSecurityW(
+                    path.as_ptr(),
+                    DACL_SECURITY_INFORMATION | ATTRIBUTE_SECURITY_INFORMATION,
+                    descriptor.as_mut_ptr().cast(),
+                    size,
+                    &mut needed,
+                )
+            });
+            match read {
+                Err(_) if needed > size => {
+                    descriptor.resize((needed as usize).div_ceil(size_of::<u32>()), 0);
+                }
+                read => {
+                    read?;
+                    break;
+                }
+            }
+        }
+        let mut stored = Self {
+            acl: ptr::null_mut(),
+            descriptor: Descriptor::Stored(descriptor),
+        };
+        stored.acl = stored.part(GetSecurityDescriptorDacl)?;
+        Ok(stored)
     }
 
     pub(crate) fn is_null(&self) -> bool {
         self.acl.is_null()
     }
 
-    /// Whether ACEs of the parent directory stay out of this DACL, which is
-    /// that of the object at `path`.
-    ///
-    /// `GetNamedSecurityInfoW` also calls the DACL of an object protected that
-    /// was moved here without `SE_DACL_AUTO_INHERITED`, because its ACEs are not
-    /// those of its new parent. What the object has on disk decides.
-    pub(crate) fn is_protected(&self, path: &Path) -> io::Result<bool> {
-        Ok(control(self.descriptor.0)? & SE_DACL_PROTECTED != 0
-            && stored_control(path)? & SE_DACL_PROTECTED != 0)
+    /// Whether ACEs of the parent directory stay out of a [`Dacl::stored`] one.
+    /// `GetNamedSecurityInfoW` says so too of an object that was moved here
+    /// without `SE_DACL_AUTO_INHERITED`, because its ACEs are not those of its
+    /// new parent.
+    pub(crate) fn is_protected(&self) -> io::Result<bool> {
+        Ok(control(self.descriptor.as_ptr())? & SE_DACL_PROTECTED != 0)
     }
 
-    /// The object's own allow and deny ACEs, without the inherited ones.
+    /// The resource attributes of an object whose DACL is a [`Dacl::stored`] one.
+    pub(crate) fn attributes(&self) -> io::Result<Vec<&[u8]>> {
+        let sacl = self.part(GetSecurityDescriptorSacl)?;
+        // SAFETY: `sacl` is null or a valid ACL, and lives as long as `self`.
+        unsafe { aces(sacl) }
+    }
+
+    /// The ACL that `get` finds in the descriptor.
+    fn part(&self, get: GetAcl) -> io::Result<*mut ACL> {
+        // SAFETY: the descriptor is valid.
+        unsafe { acl_in(self.descriptor.as_ptr(), get) }
+    }
+
+    /// The object's own ACEs that allow something, without the inherited ones.
     pub(crate) fn explicit(&self) -> io::Result<Vec<Ace>> {
         let aces = self.aces()?;
         aces.into_iter()
@@ -233,106 +297,86 @@ impl Dacl {
             .collect()
     }
 
-    /// Whether an ACE names `sid`, inherited or not.
+    /// Whether an ACE allows `sid` something, inherited or not.
     pub(crate) fn names(&self, sid: &Sid) -> io::Result<bool> {
-        Ok(self.aces()?.iter().any(|ace| sid.starts(&ace[8..])))
+        let aces = self.aces()?;
+        let mut allowed = aces.iter().filter_map(|ace| allowed(ace));
+        Ok(allowed.any(|(_, _, named)| sid.starts(named)))
     }
 
-    /// Whether `sid` is allowed all of `mask` on the object and, if that is a
-    /// directory, on what inherits from it.
-    pub(crate) fn allows(&self, sid: &Sid, mask: u32, directory: bool) -> io::Result<bool> {
+    /// What is allowed to `sids` on no condition: the rights on the object, and
+    /// those on what inherits from it.
+    pub(crate) fn rights(&self, sids: &[Sid]) -> io::Result<(u32, u32)> {
         let (mut here, mut beneath) = (0, 0);
         for ace in self.aces()? {
-            if ace[0] != ACCESS_ALLOWED_ACE_TYPE || !sid.starts(&ace[8..]) {
+            let Some((flags, mask, named)) = allowed(ace) else {
+                continue;
+            };
+            if ace.first() != Some(&ACCESS_ALLOWED_ACE_TYPE)
+                || !sids.iter().any(|sid| sid.starts(named))
+            {
                 continue;
             }
-            let flags = u32::from(ace[1]);
-            let rights = specific(u32::from_le_bytes([ace[4], ace[5], ace[6], ace[7]]));
             if flags & INHERIT_ONLY_ACE == 0 {
-                here |= rights;
+                here |= specific(mask);
             }
             if flags & SUB_CONTAINERS_AND_OBJECTS_INHERIT == SUB_CONTAINERS_AND_OBJECTS_INHERIT {
-                beneath |= rights;
+                beneath |= specific(mask);
             }
         }
-        Ok(here & mask == mask && (!directory || beneath & mask == mask))
+        Ok((here, beneath))
     }
 
     /// Every ACE, as the bytes it occupies.
     fn aces(&self) -> io::Result<Vec<&[u8]>> {
-        if self.is_null() {
-            return Ok(Vec::new());
-        }
-        // SAFETY: a non-null `acl` is a valid ACL that lives as long as `self`,
-        // and each of its ACEs states its own size.
-        unsafe {
-            (0..u32::from((*self.acl).AceCount))
-                .map(|index| {
-                    let mut ace = ptr::null_mut();
-                    bool_result(GetAce(self.acl, index, &mut ace))?;
-                    let size = (*ace.cast::<ACE_HEADER>()).AceSize;
-                    Ok(slice::from_raw_parts(ace.cast(), usize::from(size)))
-                })
-                .collect()
-        }
+        // SAFETY: `acl` is null or a valid ACL, and lives as long as `self`.
+        unsafe { aces(self.acl) }
     }
 
-    /// The ACL, which must not be null, minus the rights in `revoked`.
-    fn without(&self, revoked: &[Ace]) -> io::Result<Vec<u32>> {
-        // SAFETY: a non-null `acl` is a valid ACL.
-        let ACL {
-            AclRevision: revision,
-            AclSize: size,
-            ..
-        } = unsafe { *self.acl };
-        let revision = u32::from(revision);
-        let mut acl = vec![0u32; usize::from(size).div_ceil(size_of::<u32>())];
-        // SAFETY: `acl` has the stated length, and the alignment of an ACL.
-        bool_result(unsafe {
-            InitializeAcl(
-                acl.as_mut_ptr().cast(),
-                size_of_val(acl.as_slice()) as u32,
-                revision,
-            )
-        })?;
+    /// Put `aces` in this DACL's place at `path`.
+    ///
+    /// Always writes, because an interrupted [`Reach::Subtree`] write can leave a
+    /// directory right and its descendants wrong.
+    fn write(&self, path: &Path, reach: Reach, aces: &[Vec<u8>]) -> io::Result<()> {
+        static WRITES: Mutex<()> = Mutex::new(());
+        let _one_at_a_time = WRITES.lock().unwrap_or_else(PoisonError::into_inner);
 
-        for ace in self.aces()? {
-            let mut ace = ace.to_vec();
-            if let Some(Ace { sid, deny, mask }) = Ace::explicit(&ace)? {
-                let lost = revoked
-                    .iter()
-                    .filter(|revoked| revoked.sid == sid && revoked.deny == deny)
-                    .fold(0, |lost, revoked| lost | revoked.mask);
-                if lost != 0 && mask & !lost == 0 {
-                    continue;
-                }
-                ace[4..8].copy_from_slice(&(mask & !lost).to_le_bytes());
-            }
-            // SAFETY: `ace` is a whole ACE, and `acl` has room for all of them.
-            bool_result(unsafe {
-                AddAce(
-                    acl.as_mut_ptr().cast(),
-                    revision,
-                    u32::MAX,
-                    ace.as_ptr().cast(),
-                    ace.len() as u32,
-                )
-            })?;
+        let dacl = acl_of(aces)?;
+        if reach == Reach::Object {
+            // SAFETY: `dacl` holds a valid ACL.
+            return unsafe { self.replace(path, dacl.as_ptr().cast()) };
         }
-        Ok(acl)
+        // Without the flag an object that was moved keeps the inherited ACEs of
+        // where it came from. A protected DACL has to stay protected.
+        let inherits = match Self::stored(path)?.is_protected()? {
+            true => 0,
+            false => UNPROTECTED_DACL_SECURITY_INFORMATION,
+        };
+        // SAFETY: nul-terminated path and valid ACL, both live for the call.
+        win32_status(unsafe {
+            SetNamedSecurityInfoW(
+                wide_null(path).as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | inherits,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                dacl.as_ptr().cast(),
+                ptr::null_mut(),
+            )
+        })
     }
 
     /// Put `dacl` in this one's place at `path`, and touch nothing beneath it.
     ///
     /// # Safety
     ///
-    /// `dacl` points to a valid ACL.
+    /// `dacl` is null or points to a valid ACL.
     unsafe fn replace(&self, path: &Path, dacl: *const ACL) -> io::Result<()> {
         const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
         const INHERITANCE: u16 =
             SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED | SE_DACL_AUTO_INHERIT_REQ;
 
-        let mut control = control(self.descriptor.0)?;
+        let mut control = control(self.descriptor.as_ptr())?;
         // The kernel records SE_DACL_AUTO_INHERITED only when it is requested.
         if control & SE_DACL_AUTO_INHERITED != 0 {
             control |= SE_DACL_AUTO_INHERIT_REQ;
@@ -360,34 +404,105 @@ impl Dacl {
     }
 }
 
-/// The control bits of the security descriptor that the object at `path` has on
-/// disk.
-fn stored_control(path: &Path) -> io::Result<u16> {
-    let path = wide_null(path);
-    let mut bytes = 0;
-    // SAFETY: nul-terminated path. Without a buffer the call only reports the
-    // length it needs.
+impl Descriptor {
+    fn as_ptr(&self) -> PSECURITY_DESCRIPTOR {
+        match self {
+            Self::Allocated(LocalAllocation(descriptor)) => *descriptor,
+            Self::Stored(descriptor) => descriptor.as_ptr().cast_mut().cast(),
+        }
+    }
+}
+
+/// `GetSecurityDescriptorDacl`, or its like for the SACL.
+type GetAcl =
+    unsafe extern "system" fn(PSECURITY_DESCRIPTOR, *mut BOOL, *mut *mut ACL, *mut BOOL) -> BOOL;
+
+/// The ACL that `get` finds in `descriptor`; null when there is none.
+///
+/// # Safety
+///
+/// `descriptor` is valid. The ACL lives as long.
+unsafe fn acl_in(descriptor: PSECURITY_DESCRIPTOR, get: GetAcl) -> io::Result<*mut ACL> {
+    let (mut present, mut acl, mut defaulted) = (0, ptr::null_mut(), 0);
+    // SAFETY: the caller vouches for `descriptor`, and the rest are locals.
+    bool_result(unsafe { get(descriptor, &mut present, &mut acl, &mut defaulted) })?;
+    Ok(if present == 0 { ptr::null_mut() } else { acl })
+}
+
+/// Every ACE of an ACL, as the bytes it occupies.
+///
+/// # Safety
+///
+/// `acl` is null or points to a valid ACL that outlives `'a`.
+pub(crate) unsafe fn aces<'a>(acl: *const ACL) -> io::Result<Vec<&'a [u8]>> {
+    if acl.is_null() {
+        return Ok(Vec::new());
+    }
+    // SAFETY: the caller vouches for `acl`, and each of its ACEs states its own
+    // size.
     unsafe {
-        GetFileSecurityW(
-            path.as_ptr(),
-            DACL_SECURITY_INFORMATION,
-            ptr::null_mut(),
-            0,
-            &mut bytes,
-        )
-    };
-    let mut descriptor = vec![0u32; (bytes as usize).div_ceil(size_of::<u32>())];
-    // SAFETY: `descriptor` has the `bytes` the call asked for.
+        (0..u32::from((*acl).AceCount))
+            .map(|index| {
+                let mut ace = ptr::null_mut();
+                bool_result(GetAce(acl, index, &mut ace))?;
+                let size = (*ace.cast::<ACE_HEADER>()).AceSize;
+                Ok(slice::from_raw_parts(ace.cast(), usize::from(size)))
+            })
+            .collect()
+    }
+}
+
+/// An ACL of `aces`, in their order.
+pub(crate) fn acl_of(aces: &[Vec<u8>]) -> io::Result<Vec<u32>> {
+    let size = size_of::<ACL>() + aces.iter().map(Vec::len).sum::<usize>();
+    let mut acl = vec![0u32; size.div_ceil(size_of::<u32>())];
+    // SAFETY: `acl` has the stated length, and the alignment of an ACL.
     bool_result(unsafe {
-        GetFileSecurityW(
-            path.as_ptr(),
-            DACL_SECURITY_INFORMATION,
-            descriptor.as_mut_ptr().cast(),
-            bytes,
-            &mut bytes,
+        InitializeAcl(
+            acl.as_mut_ptr().cast(),
+            size_of_val(acl.as_slice()) as u32,
+            ACL_REVISION,
         )
     })?;
-    control(descriptor.as_mut_ptr().cast())
+    for ace in aces {
+        // SAFETY: `ace` is a whole ACE, and `acl` has room for all of them.
+        bool_result(unsafe {
+            AddAce(
+                acl.as_mut_ptr().cast(),
+                ACL_REVISION,
+                u32::MAX,
+                ace.as_ptr().cast(),
+                ace.len() as u32,
+            )
+        })?;
+    }
+    Ok(acl)
+}
+
+/// The bytes of the one ACE in `text`, a DACL (`D:`) or SACL (`S:`) in the
+/// notation of Windows.
+pub(crate) fn sddl_ace(text: &str) -> io::Result<Vec<u8>> {
+    let get: GetAcl = if text.starts_with("D:") {
+        GetSecurityDescriptorDacl
+    } else {
+        GetSecurityDescriptorSacl
+    };
+    let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    let mut descriptor = ptr::null_mut();
+    // SAFETY: `wide` is nul-terminated. On success the call allocates
+    // `descriptor`, which outlives the ACE that is copied from it.
+    unsafe {
+        bool_result(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            ptr::null_mut(),
+        ))?;
+        let descriptor = LocalAllocation(descriptor);
+        let ace = aces(acl_in(descriptor.0, get)?)?;
+        let ace = ace.first().map(|ace| ace.to_vec());
+        ace.ok_or_else(|| io::Error::other("an ACL without an ACE"))
+    }
 }
 
 /// The control bits of a valid security descriptor.
@@ -413,7 +528,7 @@ fn specific(mut mask: u32) -> u32 {
 }
 
 /// Memory that Windows allocated and the caller frees with `LocalFree`.
-struct LocalAllocation(*mut core::ffi::c_void);
+pub(crate) struct LocalAllocation(pub(crate) *mut core::ffi::c_void);
 
 impl Drop for LocalAllocation {
     fn drop(&mut self) {
@@ -422,11 +537,11 @@ impl Drop for LocalAllocation {
     }
 }
 
-fn wide_null(path: &Path) -> Vec<u16> {
+pub(crate) fn wide_null(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()
 }
 
-fn win32_status(status: u32) -> io::Result<()> {
+pub(crate) fn win32_status(status: u32) -> io::Result<()> {
     match status {
         0 => Ok(()),
         status => Err(io::Error::from_raw_os_error(status as i32)),
@@ -458,16 +573,17 @@ pub(crate) mod tests {
     /// Cuts the object off from the ACEs of its parent, which come back when
     /// the parent's tree is written again.
     pub(crate) fn drop_inherited(path: &Path) {
-        let own = grant(FILE_ALL_ACCESS);
-        let mut dacl = ptr::null_mut();
-        // SAFETY: the entry points into `own`, live for the call.
-        let status =
-            unsafe { SetEntriesInAclW(1, &own.entry(Reach::Object), ptr::null(), &mut dacl) };
-        win32_status(status).unwrap();
-        let dacl = LocalAllocation(dacl.cast());
-        // SAFETY: `dacl` holds a valid ACL.
-        unsafe { Dacl::read(path).unwrap().replace(path, dacl.0.cast()) }.unwrap();
+        put(
+            path,
+            &[grant(FILE_ALL_ACCESS, Reach::Object).bytes().unwrap()],
+        );
         assert!(!inherits(path));
+    }
+
+    /// Makes `aces` all that the object has.
+    pub(crate) fn put(path: &Path, aces: &[Vec<u8>]) {
+        let dacl = Dacl::read(path).unwrap();
+        dacl.write(path, Reach::Object, aces).unwrap();
     }
 
     pub(crate) fn inherits(path: &Path) -> bool {
@@ -477,14 +593,19 @@ pub(crate) mod tests {
             .any(|ace| u32::from(ace[1]) & INHERITED_ACE != 0)
     }
 
-    fn state(path: &Path) -> (Vec<Vec<u8>>, u16) {
+    /// Every ACE of the object at `path`, and the control bits of its DACL.
+    pub(crate) fn state(path: &Path) -> (Vec<Vec<u8>>, u16) {
         let dacl = Dacl::read(path).unwrap();
         let aces = dacl.aces().unwrap().into_iter().map(<[u8]>::to_vec);
-        (aces.collect(), control(dacl.descriptor.0).unwrap())
+        (aces.collect(), control(dacl.descriptor.as_ptr()).unwrap())
     }
 
-    fn grant(mask: u32) -> Ace {
-        Ace::allow(Sid::well_known(WinAuthenticatedUserSid).unwrap(), mask)
+    fn grant(mask: u32, reach: Reach) -> Ace {
+        Ace::new(
+            Sid::well_known(WinAuthenticatedUserSid).unwrap(),
+            mask,
+            reach,
+        )
     }
 
     #[test]
@@ -492,56 +613,55 @@ pub(crate) mod tests {
         let dir = temp_dir("reach");
         let child = dir.join("child");
         std::fs::write(&child, "").unwrap();
-        let inheritance = state(&dir).1;
         let before = state(&child);
+        let inheritance = state(&dir).1;
 
-        revise(&dir, Reach::Object, &[], &[grant(FILE_GENERIC_READ)]).unwrap();
-        assert_eq!(
-            Dacl::read(&dir).unwrap().explicit().unwrap(),
-            [grant(FILE_GENERIC_READ)]
-        );
+        let object = grant(FILE_GENERIC_READ, Reach::Object);
+        revise(&dir, |_| true, std::slice::from_ref(&object)).unwrap();
+        let [own] = &Dacl::read(&dir).unwrap().explicit().unwrap()[..] else {
+            panic!("one ACE was added");
+        };
+        assert!(own.is(&object));
         assert_eq!(state(&dir).1, inheritance);
         assert_eq!(state(&child), before);
 
-        revise(&dir, Reach::Subtree, &[], &[grant(FILE_GENERIC_READ)]).unwrap();
+        revise(&dir, |_| true, &[grant(FILE_GENERIC_READ, Reach::Subtree)]).unwrap();
         assert_ne!(state(&child).0, before.0);
-        revise(&dir, Reach::Subtree, &[grant(u32::MAX)], &[]).unwrap();
+        revise(&dir, |_| false, &[]).unwrap();
         assert_eq!(state(&child).0, before.0);
 
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn revoking_a_grant_leaves_the_rights_that_were_there_before() {
+    fn what_was_there_before_stays_when_an_ace_comes_and_goes() {
         let dir = temp_dir("revoke");
-        revise(&dir, Reach::Object, &[], &[grant(FILE_GENERIC_READ)]).unwrap();
+        revise(&dir, |_| true, &[grant(FILE_GENERIC_READ, Reach::Object)]).unwrap();
         let before = state(&dir);
 
-        revise(&dir, Reach::Object, &[], &[grant(FILE_WRITE_DATA)]).unwrap();
+        revise(&dir, |_| true, &[grant(FILE_WRITE_DATA, Reach::Object)]).unwrap();
         assert_ne!(state(&dir), before);
-        revise(&dir, Reach::Object, &[grant(FILE_WRITE_DATA)], &[]).unwrap();
+        revise(&dir, |ace| ace.mask != FILE_WRITE_DATA, &[]).unwrap();
         assert_eq!(state(&dir), before);
 
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn only_a_grant_that_reaches_a_whole_tree_allows_it() {
-        let dir = temp_dir("allows");
+    fn rights_are_told_apart_by_what_they_reach() {
+        let dir = temp_dir("rights");
         let child = dir.join("child");
-        let Ace { sid, mask, .. } = grant(FILE_GENERIC_READ);
-        let allows = |path: &Path, mask, directory| {
-            let dacl = Dacl::read(path).unwrap();
-            dacl.allows(&sid, mask, directory).unwrap()
-        };
+        let sid = [grant(0, Reach::Object).sid];
+        let rights = |path: &Path| Dacl::read(path).unwrap().rights(&sid).unwrap();
+        let (here, beneath) = rights(&dir);
 
-        revise(&dir, Reach::Object, &[], &[grant(mask)]).unwrap();
-        assert!(!allows(&dir, mask, true));
-        revise(&dir, Reach::Subtree, &[], &[grant(mask)]).unwrap();
+        revise(&dir, |_| true, &[grant(FILE_GENERIC_WRITE, Reach::Object)]).unwrap();
+        assert_eq!(rights(&dir), (here | FILE_GENERIC_WRITE, beneath));
+        revise(&dir, |_| true, &[grant(FILE_GENERIC_READ, Reach::Subtree)]).unwrap();
         std::fs::write(&child, "").unwrap();
-        assert!(allows(&dir, mask, true));
-        assert!(allows(&child, mask, false));
-        assert!(!allows(&dir, mask | FILE_WRITE_DATA, true));
+        let read = FILE_GENERIC_READ;
+        assert_eq!(rights(&dir).1, beneath | read);
+        assert_eq!(rights(&child), (beneath | read, 0));
 
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -563,8 +683,8 @@ pub(crate) mod tests {
         // SAFETY: a DACL may be null.
         unsafe { Dacl::read(&dir).unwrap().replace(&dir, ptr::null()) }.unwrap();
 
-        revise(&dir, Reach::Object, &[], &[grant(FILE_GENERIC_READ)]).unwrap_err();
-        revise(&dir, Reach::Object, &[grant(FILE_GENERIC_READ)], &[]).unwrap();
+        revise(&dir, |_| true, &[grant(FILE_GENERIC_READ, Reach::Object)]).unwrap_err();
+        revise(&dir, |_| false, &[]).unwrap();
         assert!(Dacl::read(&dir).unwrap().is_null());
 
         let _ = std::fs::remove_dir_all(dir);

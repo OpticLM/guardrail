@@ -19,11 +19,7 @@ use windows_sys::Win32::Foundation::{
     DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED,
     GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
 };
-use windows_sys::Win32::Security::{
-    CreateRestrictedToken, GetTokenInformation, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
-    TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_QUERY,
-    TOKEN_USER, TokenGroups, TokenUser,
-};
+use windows_sys::Win32::Security::SECURITY_CAPABILITIES;
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_READ_ATTRIBUTES,
     FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_CHAR, GetFileAttributesW, GetFileType,
@@ -37,29 +33,24 @@ use windows_sys::Win32::System::Pipes::{
     CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, CreateProcessW,
-    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
-    GetCurrentProcessId, InitializeProcThreadAttributeList, OpenProcessToken,
-    PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-    PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-    PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
-    UpdateProcThreadAttribute,
+    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
+    EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetCurrentProcessId,
+    InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_PARENT_PROCESS,
+    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
+    STARTUPINFOEXW, STARTUPINFOW, TerminateProcess, UpdateProcThreadAttribute,
 };
 use windows_sys::Win32::System::WindowsProgramming::PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
 
 use crate::appcontainer::AppContainer;
 use crate::handle::{bool_result, owned_handle_from_raw, resume_then_close_thread};
 use crate::job;
-use crate::sid::Sid;
-
-const SE_GROUP_INTEGRITY: u32 = 0x20;
 
 pub(crate) fn launch(
     command: SandboxCommand,
     env: &BTreeMap<String, String>,
     job: OwnedHandle,
     appcontainer: &AppContainer,
-    restricting: &[Sid],
 ) -> Result<SandboxChild> {
     let mut command_line = command_line_block(&command.program, &command.args);
     let environment = environment_block(env);
@@ -130,19 +121,16 @@ pub(crate) fn launch(
         .update_parent_process(&mut parent_process)
         .map_err(|err| Error::confinement("handle broker", err))?;
     startup.lpAttributeList = attributes.as_mut_ptr();
-    let restricted_token =
-        restricted_token(restricting).map_err(|err| Error::confinement("restricted-token", err))?;
 
     let mut process_info = PROCESS_INFORMATION::default();
 
     // SAFETY: all pointers either are null or point to nul-terminated UTF-16
     // buffers that outlive the call. `command_line` is mutable because
-    // CreateProcessAsUserW may rewrite its command-line buffer. The restricted
-    // token, extended startup attribute list, SECURITY_CAPABILITIES, helper
-    // process, and three helper-owned standard handles outlive the call.
+    // CreateProcessW may rewrite its command-line buffer. The extended startup
+    // attribute list, SECURITY_CAPABILITIES, helper process, and three
+    // helper-owned standard handles outlive the call.
     let created = unsafe {
-        CreateProcessAsUserW(
-            restricted_token.as_raw_handle(),
+        CreateProcessW(
             application_name_ptr,
             command_line.as_mut_ptr(),
             ptr::null(),
@@ -724,93 +712,6 @@ fn anon_pipe(ours_readable: bool) -> io::Result<(OwnedHandle, OwnedHandle)> {
         let theirs = unsafe { owned_handle_from_raw(raw_theirs) }?;
         return Ok((ours, theirs));
     }
-}
-
-/// This process's token for a child, restricted to `guardrail`'s SIDs.
-///
-/// Without any it is left unrestricted: schannel serves no caller whose token is
-/// restricted (its package lacks `SECPKG_FLAG_RESTRICTED_TOKENS`), and TLS in
-/// curl, git, PowerShell, and .NET goes through schannel.
-fn restricted_token(guardrail: &[Sid]) -> io::Result<OwnedHandle> {
-    let mut current = ptr::null_mut();
-    // SAFETY: valid out-pointer; the handle is owned from here on.
-    let current = unsafe {
-        bool_result(OpenProcessToken(
-            GetCurrentProcess(),
-            TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY,
-            &mut current,
-        ))?;
-        owned_handle_from_raw(current)?
-    };
-
-    let user_buffer = token_information(&current, TokenUser)?;
-    let groups_buffer = token_information(&current, TokenGroups)?;
-    // SAFETY: Windows filled each buffer with the structure that belongs to the
-    // class asked for. Both outlive their borrows.
-    let (user, groups) = unsafe {
-        let groups = &*groups_buffer.as_ptr().cast::<TOKEN_GROUPS>();
-        (
-            (*user_buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid,
-            std::slice::from_raw_parts(groups.Groups.as_ptr(), groups.GroupCount as usize),
-        )
-    };
-
-    // Mirroring Chromium's USER_RESTRICTED_SAME_ACCESS level, copying the
-    // source token's user and non-integrity group SIDs lets normal runtime
-    // resources pass the second check. The extra guardrail SIDs add only a
-    // deny-ACE veto and its explicit re-allow exception; neither can broaden
-    // access because both checks must pass.
-    let mut restricting = Vec::new();
-    if !guardrail.is_empty() {
-        let groups = groups
-            .iter()
-            .filter(|group| group.Attributes & SE_GROUP_INTEGRITY == 0)
-            .map(|group| group.Sid);
-        let sids = [user]
-            .into_iter()
-            .chain(groups)
-            .chain(guardrail.iter().map(Sid::as_psid));
-        restricting.extend(sids.map(|sid| SID_AND_ATTRIBUTES {
-            Sid: sid,
-            Attributes: 0,
-        }));
-    }
-
-    let mut token = ptr::null_mut();
-    // SAFETY: `restricting` points to SIDs that outlive the call, and the new
-    // handle is owned from here on.
-    unsafe {
-        bool_result(CreateRestrictedToken(
-            current.as_raw_handle(),
-            0,
-            0,
-            ptr::null(),
-            0,
-            ptr::null(),
-            restricting.len() as u32,
-            restricting.as_ptr(),
-            &mut token,
-        ))?;
-        owned_handle_from_raw(token)
-    }
-}
-
-/// What Windows says of `token` when asked for `class`, aligned for any of its
-/// structures.
-fn token_information(
-    token: &OwnedHandle,
-    class: TOKEN_INFORMATION_CLASS,
-) -> io::Result<Vec<usize>> {
-    let token = token.as_raw_handle();
-    let mut bytes = 0;
-    // SAFETY: without a buffer the call only reports the length it needs.
-    unsafe { GetTokenInformation(token, class, ptr::null_mut(), 0, &mut bytes) };
-    let mut buffer = vec![0usize; (bytes as usize).div_ceil(mem::size_of::<usize>())];
-    // SAFETY: `buffer` has the `bytes` the call asked for.
-    bool_result(unsafe {
-        GetTokenInformation(token, class, buffer.as_mut_ptr().cast(), bytes, &mut bytes)
-    })?;
-    Ok(buffer)
 }
 
 struct AttributeList {

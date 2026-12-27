@@ -22,6 +22,8 @@
 //! | `darwin_sandbox_profiles` | ignored | trusted `.sb` policy imports that can grant access absent from `fs`/`network` | ignored |
 //! | `windows_cache_namespace` | ignored | ignored | AppContainer profile |
 //! | `windows_com` | ignored | ignored | opt-in `lpacCom` capability |
+//! | `windows_instrumentation` | ignored | ignored | opt-in `lpacInstrumentation` capability |
+//! | `windows_skip_ungranted` | ignored | ignored | allow rules that cannot be granted are skipped |
 //!
 //! See each backend crate's documentation for the platform's exact semantics
 //! and limits.
@@ -42,13 +44,12 @@ pub use guardrail_macos::MacosBackend as PlatformBackend;
 #[cfg(windows)]
 pub use guardrail_windows::WindowsBackend as PlatformBackend;
 
-/// Windows host-grant and namespace helpers (`guardrail-windows` re-exports):
-/// device/ancestor grant checks for `guardrail-host-setup` state, and deletion
-/// of a namespace's AppContainer profile.
+/// Windows only: what the machine lacks of the setup that `guardrail-host-setup`
+/// makes, and removal of what guardrail leaves on the host for a user.
 #[cfg(windows)]
 pub use guardrail_windows::{
-    cleanup_namespace as cleanup_windows_namespace, mount_point_manager_access_configured,
-    null_device_write_configured, system_traverse_grants_configured,
+    cleanup_namespace as cleanup_windows_namespace, cleanup_user as cleanup_windows_user,
+    missing_host_setup as missing_windows_host_setup,
 };
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
