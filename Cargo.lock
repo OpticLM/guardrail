@@ -278,7 +278,7 @@ dependencies = [
 
 [[package]]
 name = "guardrail"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "guardrail-core",
  "guardrail-linux",
@@ -288,7 +288,7 @@ dependencies = [
 
 [[package]]
 name = "guardrail-core"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "libc",
  "serde",
@@ -297,7 +297,7 @@ dependencies = [
 
 [[package]]
 name = "guardrail-exec"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "guardrail",
@@ -306,7 +306,7 @@ dependencies = [
 
 [[package]]
 name = "guardrail-linux"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "guardrail-core",
  "landlock",
@@ -317,7 +317,7 @@ dependencies = [
 
 [[package]]
 name = "guardrail-macos"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "getrandom",
  "guardrail-core",
@@ -326,7 +326,7 @@ dependencies = [
 
 [[package]]
 name = "guardrail-napi"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "guardrail",
  "napi",
@@ -336,7 +336,7 @@ dependencies = [
 
 [[package]]
 name = "guardrail-windows"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "flatbuffers",
  "guardrail-core",
