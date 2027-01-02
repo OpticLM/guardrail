@@ -5,6 +5,7 @@ use guardrail_core::{
     canonicalize_for_explain, explain,
 };
 
+use crate::child::drop_signal_handlers;
 use crate::{fs, ipc, net, ns, rlimit, seccomp, support};
 
 /// The Linux sandbox backend.
@@ -83,6 +84,11 @@ impl Backend for LinuxBackend {
         // fork. It returns an io::Error instead of panicking.
         unsafe {
             command.pre_exec(move || {
+                // Ahead of the confinement: until it execs, a signal to the
+                // child would run the handlers of the program it was forked
+                // from.
+                drop_signal_handlers()?;
+
                 // (1) NO_NEW_PRIVS first: required for Landlock and seccomp
                 //     below, and a hardening measure on its own. prctl is
                 //     async-signal-safe.

@@ -36,6 +36,7 @@ use guardrail_core::{
     Error, FsAccess, FsRight, NetworkPolicy, Result, UserNamespacePolicy, explain as core_explain,
 };
 
+use crate::child::close;
 use crate::{ipc, net, ns};
 
 // Stable Landlock UAPI values through ABI v2. The private IPC-mount rules
@@ -357,8 +358,7 @@ impl PreparedRuleset {
         } else {
             Err(std::io::Error::last_os_error())
         };
-        // SAFETY: path_fd was opened above and is owned here.
-        unsafe { libc::close(path_fd) };
+        close(path_fd);
         result
     }
 
