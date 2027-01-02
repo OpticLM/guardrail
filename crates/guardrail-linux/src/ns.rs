@@ -61,6 +61,8 @@ use std::io;
 
 use guardrail_core::{Error, Result};
 
+use crate::child::{close, drop_signal_handlers};
+
 // Kernel ABI constants for the new mount API (include/uapi/linux/mount.h,
 // include/uapi/linux/fcntl.h). Defined locally because the libc crate does
 // not expose all of them on every supported target (e.g. musl); the values
@@ -204,8 +206,7 @@ impl PreparedNamespace {
                 c"",
                 OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC | AT_EMPTY_PATH | AT_RECURSIVE,
             );
-            // SAFETY: source_fd was opened above and is owned here.
-            unsafe { libc::close(source_fd) };
+            close(source_fd);
             *slot_fd = cloned?;
         }
 
@@ -252,8 +253,7 @@ fn open_target(target: &Target) -> io::Result<libc::c_int> {
         Ok(fd)
     };
     if verdict.is_err() {
-        // SAFETY: fd was opened above and is owned here.
-        unsafe { libc::close(fd) };
+        close(fd);
     }
     verdict
 }
@@ -308,8 +308,7 @@ fn apply_op(op: &MaskOp, clone_fds: &mut [libc::c_int]) -> io::Result<()> {
             with_target(target, |tfd| {
                 let mfd = new_tmpfs(mode, attrs)?;
                 let result = move_mount_onto(mfd, tfd);
-                // SAFETY: mfd was created above and is owned here.
-                unsafe { libc::close(mfd) };
+                close(mfd);
                 result
             })
         }
@@ -334,8 +333,7 @@ fn apply_op(op: &MaskOp, clone_fds: &mut [libc::c_int]) -> io::Result<()> {
             if fd < 0 {
                 return Err(io::Error::last_os_error());
             }
-            // SAFETY: fd was opened above and is owned here.
-            unsafe { libc::close(fd) };
+            close(fd);
             Ok(())
         }
         MaskOp::Attach { slot, path } => {
@@ -346,8 +344,7 @@ fn apply_op(op: &MaskOp, clone_fds: &mut [libc::c_int]) -> io::Result<()> {
                 .expect("attach slot must index a clone fd");
             let fd = *slot_fd;
             move_mount_fd(fd, path)?;
-            // SAFETY: fd was opened by `enter` and is consumed here.
-            unsafe { libc::close(fd) };
+            close(fd);
             *slot_fd = -1;
             Ok(())
         }
@@ -368,8 +365,7 @@ fn apply_op(op: &MaskOp, clone_fds: &mut [libc::c_int]) -> io::Result<()> {
                 )?;
                 let result = mount_setattr_fd(otfd, at_recursive, *attr_set)
                     .and_then(|()| move_mount_onto(otfd, tfd));
-                // SAFETY: otfd was opened above and is owned here.
-                unsafe { libc::close(otfd) };
+                close(otfd);
                 result
             })
         }
@@ -384,8 +380,7 @@ where
 {
     let tfd = open_target(target)?;
     let result = f(tfd);
-    // SAFETY: tfd was opened above and is owned here.
-    unsafe { libc::close(tfd) };
+    close(tfd);
     result
 }
 
@@ -397,8 +392,7 @@ fn new_tmpfs(mode: &CStr, attrs: u64) -> io::Result<libc::c_int> {
         libc::syscall(libc::SYS_fsopen, c"tmpfs".as_ptr(), FSOPEN_CLOEXEC) as libc::c_int
     })?;
     let result = configure_and_mount_tmpfs(fsfd, mode, attrs);
-    // SAFETY: fsfd was opened above and is owned here.
-    unsafe { libc::close(fsfd) };
+    close(fsfd);
     result
 }
 
@@ -451,8 +445,7 @@ fn hide_file(target: libc::c_int) -> io::Result<()> {
     // clone is sealed read-only below.
     let mfd = new_tmpfs(c"0", MASK_MOUNT_ATTRS)?;
     let result = hide_file_onto(mfd, target);
-    // SAFETY: mfd was created above and is owned here.
-    unsafe { libc::close(mfd) };
+    close(mfd);
     result
 }
 
@@ -467,8 +460,7 @@ fn hide_file_onto(mfd: libc::c_int, target: libc::c_int) -> io::Result<()> {
             0o000 as libc::c_uint,
         )
     })?;
-    // SAFETY: ffd was opened above and is owned here.
-    unsafe { libc::close(ffd) };
+    close(ffd);
     let otfd = open_tree(mfd, c"f", OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC)?;
     // The mount itself goes read-only, so not even the owner can chmod the
     // mode-0 file back open.
@@ -478,8 +470,7 @@ fn hide_file_onto(mfd: libc::c_int, target: libc::c_int) -> io::Result<()> {
         MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC,
     )
     .and_then(|()| move_mount_onto(otfd, target));
-    // SAFETY: otfd was opened above and is owned here.
-    unsafe { libc::close(otfd) };
+    close(otfd);
     result
 }
 
@@ -527,8 +518,8 @@ pub(crate) fn probe_namespace_support() -> Result<()> {
     let mut namespace = PreparedNamespace::new(&MountPlan::default());
 
     // SAFETY: fork takes no arguments; the child below only calls
-    // async-signal-safe functions (unshare, open, write, close, mount,
-    // _exit) before exiting.
+    // async-signal-safe functions (sigaction, unshare, open, write, close,
+    // mount, _exit) before exiting.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         return Err(Error::confinement(
@@ -537,7 +528,7 @@ pub(crate) fn probe_namespace_support() -> Result<()> {
         ));
     }
     if pid == 0 {
-        let code = match namespace.enter() {
+        let code = match drop_signal_handlers().and_then(|()| namespace.enter()) {
             Ok(()) => 0,
             Err(err) => err.raw_os_error().unwrap_or(libc::EIO),
         };
@@ -609,8 +600,7 @@ fn write_file(path: &CStr, buf: &[u8]) -> io::Result<()> {
     } else {
         Some(io::Error::from_raw_os_error(libc::EIO))
     };
-    // SAFETY: fd was opened above and is owned here.
-    unsafe { libc::close(fd) };
+    close(fd);
     err.map_or(Ok(()), Err)
 }
 

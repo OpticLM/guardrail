@@ -4,8 +4,9 @@
 //! `pre_exec` hook: resource limits via `setrlimit`, plus Landlock filesystem
 //! rules and seccomp-BPF filters for network and kernel attack surface.
 //! Policies and all host-path Landlock rules are built in the parent; the post-fork child only
-//! issues raw syscalls (`prctl`, `unshare`, `mount`, `setrlimit`,
-//! `landlock_add_rule`, `landlock_restrict_self`, `close_range`, `seccomp`)
+//! issues raw syscalls (`sigaction`, `prctl`, `unshare`, `mount`, `close`,
+//! `setrlimit`, `landlock_add_rule`, `landlock_restrict_self`, `close_range`,
+//! `seccomp`)
 //! over parent-prepared data — the async-signal-safe subset the `pre_exec`
 //! contract requires when the parent is multithreaded (e.g. Node via
 //! `guardrail-napi`). Every parent file descriptor above stderr is marked
@@ -286,6 +287,7 @@
 #![cfg(target_os = "linux")]
 
 mod backend;
+mod child;
 mod fs;
 mod ipc;
 mod net;
